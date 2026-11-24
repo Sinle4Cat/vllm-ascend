@@ -87,6 +87,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Enable PyPTO V14 SHMEM Mega-Kernel target-verify worker for Qwen3-Next
+    # W8A8 TP=4 + DSpark speculative decoding. Default: 0 (disabled).
+    # Valid values: 0 or 1.
+    "VLLM_ASCEND_ENABLE_PYPTO_V14": lambda: _strict_binary_env("VLLM_ASCEND_ENABLE_PYPTO_V14"),
 }
 
 # end-env-vars-definition

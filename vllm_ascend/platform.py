@@ -28,6 +28,8 @@ import vllm.envs as envs_vllm
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
+import vllm_ascend.envs as envs_ascend
+
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
@@ -1367,6 +1369,11 @@ def _setup_worker_and_scheduler(
         ):
             logger.info("openEuler Xlite enabled. See: https://atomgit.com/openeuler/GVirt/tree/master/xlite")
             parallel_config.worker_cls = "vllm_ascend.xlite.xlite_worker.XliteWorker"
+        elif envs_ascend.VLLM_ASCEND_ENABLE_PYPTO_V14 and hardware_profile.supports(
+            HardwareCapability.STANDARD_WORKER_PATCHES
+        ):
+            logger.info("PyPTO V14 SHMEM Mega-Kernel worker enabled via VLLM_ASCEND_ENABLE_PYPTO_V14=1.")
+            parallel_config.worker_cls = "vllm_ascend.pypto.worker.PyptoV14Worker"
         else:
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
