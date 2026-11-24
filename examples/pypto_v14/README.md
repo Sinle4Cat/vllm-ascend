@@ -1,5 +1,7 @@
 # PyPTO V14 SHMEM Mega-Kernel Integration (Qwen3-Next W8A8 TP=4 + DSpark K=7)
 
+> Detailed Chinese deployment & operations guide: [`USAGE_zh.md`](USAGE_zh.md)
+
 This directory contains the launch script and configuration reference for `vllm_ascend.pypto`, an opt-in PyPTO V14 SHMEM Mega-Kernel target-verify acceleration package built on stock `pypto 0.3.0`, CANN 9.2.1, and vLLM-Ascend v0.30.0.
 
 ## Key Properties
