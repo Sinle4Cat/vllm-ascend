@@ -163,6 +163,21 @@ class GDNSpecDecodeMetadata:
     actual_seq_lengths: torch.Tensor | None
 
 
+@dataclass
+class MegaGDNMetadata:
+    """Compact per-step metadata built once for xllm_ops Mega GDN kernels."""
+
+    prefill_cu_seqlens: torch.Tensor | None = None
+    prefill_read_indices: torch.Tensor | None = None
+    prefill_write_indices: torch.Tensor | None = None
+    prefill_num_chunks: int = 0
+    spec_pages: torch.Tensor | None = None
+    spec_query_start_loc: torch.Tensor | None = None
+    spec_num_accepted_tokens: torch.Tensor | None = None
+    decode_pages: torch.Tensor | None = None
+    decode_query_start_loc: torch.Tensor | None = None
+
+
 def _build_actual_seq_lengths(
     query_start_loc: torch.Tensor,
     num_sequences: int,
@@ -972,6 +987,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
+        self._attach_mega_gdn_metadata(attn_metadata, prefill_query_start_loc_cpu)
+        return attn_metadata
+
+    def _attach_mega_gdn_metadata(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        prefill_query_start_loc_cpu: torch.Tensor | None,
+    ) -> GDNAttentionMetadata:
+        attn_metadata.mega_gdn_metadata = None
         return attn_metadata
 
     def _build_prefill_has_initial_state(
@@ -1020,3 +1044,121 @@ class AscendGDNFusedAttentionBackend(AscendGDNAttentionBackend):
         if get_pcp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
             return AscendGDNHostMetadataBuilder
         return AscendGDNAttentionMetadataBuilder
+
+
+class AscendMegaGDNMetadataBuilder(AscendGDNAttentionMetadataBuilder):
+    """One-shot metadata builder for xllm_ops Mega GDN; skips all FLA metadata."""
+
+    _USE_COMMON_KERNEL_METADATA = False
+    build_device_chunk_metadata = False
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        sequence_index_capacity = max(
+            self.vllm_config.scheduler_config.max_num_seqs,
+            self.decode_cudagraph_max_bs,
+        )
+        self._mega_neg_one_i32 = torch.tensor(-1, dtype=torch.int32, device=device)
+        self._mega_decode_pages_i32 = torch.empty(
+            (sequence_index_capacity, 1), dtype=torch.int32, device=device
+        )
+        if device.type != "cpu":
+            try:
+                import xllm_ops
+
+                xllm_ops.prepare_device(device)
+            except Exception:
+                pass
+
+    def _attach_spec_decode_metadata(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> GDNAttentionMetadata:
+        attn_metadata.spec_decode_metadata = None
+        return attn_metadata
+
+    def _attach_mega_gdn_metadata(
+        self,
+        attn_metadata: GDNAttentionMetadata,
+        prefill_query_start_loc_cpu: torch.Tensor | None,
+    ) -> GDNAttentionMetadata:
+        prefill_cu_seqlens: torch.Tensor | None = None
+        prefill_read_indices: torch.Tensor | None = None
+        prefill_write_indices: torch.Tensor | None = None
+        prefill_num_chunks = 0
+        if attn_metadata.num_prefills > 0:
+            prefill_cu_seqlens = attn_metadata.prefill_query_start_loc
+            st_idx = attn_metadata.prefill_state_indices
+            assert st_idx is not None
+            prefill_write_indices = st_idx if st_idx.dtype == torch.int32 else st_idx.to(torch.int32)
+            has_init = attn_metadata.prefill_has_initial_state
+            assert has_init is not None
+            prefill_read_indices = torch.where(has_init, prefill_write_indices, self._mega_neg_one_i32)
+            if prefill_query_start_loc_cpu is not None and prefill_query_start_loc_cpu.numel() > 1:
+                diffs = (prefill_query_start_loc_cpu[1:] - prefill_query_start_loc_cpu[:-1]).tolist()
+                prefill_num_chunks = sum((int(d) + 127) // 128 for d in diffs if int(d) > 0)
+            else:
+                prefill_num_chunks = (attn_metadata.num_prefill_tokens + 127) // 128
+
+        spec_pages: torch.Tensor | None = None
+        spec_query_start_loc: torch.Tensor | None = None
+        spec_num_accepted_tokens: torch.Tensor | None = None
+        if attn_metadata.spec_sequence_masks is not None:
+            spec_query_start_loc = attn_metadata.spec_query_start_loc
+            assert spec_query_start_loc is not None
+            assert attn_metadata.spec_state_indices_tensor is not None
+            assert attn_metadata.num_accepted_tokens is not None
+            spec_num_rows = spec_query_start_loc.size(0) - 1
+            spec_pages = attn_metadata.spec_state_indices_tensor[:spec_num_rows]
+            spec_num_accepted_tokens = attn_metadata.num_accepted_tokens[:spec_num_rows]
+
+        decode_pages: torch.Tensor | None = None
+        decode_query_start_loc: torch.Tensor | None = None
+        if attn_metadata.num_decodes > 0:
+            assert attn_metadata.non_spec_query_start_loc is not None
+            assert attn_metadata.non_spec_state_indices_tensor is not None
+            if (
+                self.use_full_cuda_graph
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_spec_decodes == 0
+            ):
+                dec_rows = attn_metadata.non_spec_query_start_loc.size(0) - 1
+            else:
+                dec_rows = attn_metadata.num_decodes
+            decode_pages = self._mega_decode_pages_i32[:dec_rows]
+            decode_pages[:, 0].copy_(
+                attn_metadata.non_spec_state_indices_tensor[:dec_rows],
+                non_blocking=True,
+            )
+            decode_query_start_loc = attn_metadata.non_spec_query_start_loc[: dec_rows + 1]
+
+        attn_metadata.mega_gdn_metadata = MegaGDNMetadata(
+            prefill_cu_seqlens=prefill_cu_seqlens,
+            prefill_read_indices=prefill_read_indices,
+            prefill_write_indices=prefill_write_indices,
+            prefill_num_chunks=prefill_num_chunks,
+            spec_pages=spec_pages,
+            spec_query_start_loc=spec_query_start_loc,
+            spec_num_accepted_tokens=spec_num_accepted_tokens,
+            decode_pages=decode_pages,
+            decode_query_start_loc=decode_query_start_loc,
+        )
+        return attn_metadata
+
+
+class AscendMegaGDNBackend(AscendGDNAttentionBackend):
+    """Select the one-shot Mega GDN metadata builder when xllm_ops is enabled."""
+
+    @staticmethod
+    def get_builder_cls() -> type[AscendGDNAttentionMetadataBuilder]:
+        from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
+
+        if get_pcp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_mega_gdn():
+            return AscendMegaGDNMetadataBuilder
+        return AscendGDNFusedAttentionBackend.get_builder_cls()

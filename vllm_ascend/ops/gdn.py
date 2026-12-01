@@ -16,6 +16,7 @@
 #
 
 from functools import lru_cache, wraps
+import os
 
 import torch
 import torch_npu
@@ -44,7 +45,11 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
-from vllm_ascend.ops.gdn_attn_builder import AscendGDNFusedAttentionBackend
+from vllm_ascend.ops.gdn_attn_builder import (
+    AscendGDNFusedAttentionBackend,
+    AscendMegaGDNBackend,
+    MegaGDNMetadata,
+)
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -61,6 +66,274 @@ def _get_fla_gdn_prefill_op():
     except ImportError:
         return None
     return chunk_gated_delta_rule_fwd
+
+
+@lru_cache(maxsize=1)
+def _get_xllm_mega_gdn_ops():
+    try:
+        import xllm_ops  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return xllm_ops if xllm_ops.is_available() else None
+
+
+def _layer_supports_mega_gdn(layer: nn.Module) -> bool:
+    cached = getattr(layer, "_mega_gdn_enabled", None)
+    if cached is not None:
+        return cached
+    conv1d = _get_base_conv1d(layer)
+    state_ok = True
+    if hasattr(layer, "get_state_dtype"):
+        try:
+            conv_dtype, ssm_dtype = layer.get_state_dtype()
+            state_ok = conv_dtype == torch.bfloat16 and ssm_dtype == torch.float32
+        except Exception:
+            state_ok = False
+    enabled = (
+        AscendGatedDeltaNetAttention._supports_mega_gdn()
+        and state_ok
+        and getattr(layer, "head_k_dim", None) == 128
+        and getattr(layer, "head_v_dim", None) == 128
+        and getattr(layer, "conv_kernel_size", None) == 4
+        and getattr(layer, "activation", None) == "silu"
+        and getattr(conv1d, "bias", None) is None
+        and getattr(getattr(layer, "norm", None), "norm_before_gate", True) is True
+        and getattr(getattr(layer, "model_config", None), "dtype", None) == torch.bfloat16
+    )
+    layer._mega_gdn_enabled = enabled
+    return enabled
+
+
+def _prepare_mega_gdn_params(layer: nn.Module) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (id(layer.dt_bias), id(layer.norm.weight), id(layer.A_log))
+    cached = getattr(layer, "_mega_gdn_param_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1], cached[2], cached[3]
+    dt_bias_f32 = layer.dt_bias.to(torch.float32).contiguous()
+    norm_w = layer.norm.weight.to(torch.bfloat16).contiguous()
+    a_log_f32 = layer.A_log.to(torch.float32).contiguous()
+    layer._mega_gdn_param_cache = (key, dt_bias_f32, norm_w, a_log_f32)
+    return dt_bias_f32, norm_w, a_log_f32
+
+
+def _forward_core_mega_gdn(
+    layer: nn.Module,
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    metadata: GDNAttentionMetadata,
+    mega: MegaGDNMetadata,
+) -> None:
+    ops = _get_xllm_mega_gdn_ops()
+    assert ops is not None
+    conv_state, ssm_state = layer.kv_cache[0], layer.kv_cache[1]
+    global_null = conv_state.stride(0) != conv_state.size(1) * conv_state.size(2)
+    conv_w = _get_packed_conv_weights(layer)
+    dt_bias_f32, norm_w, a_log_f32 = _prepare_mega_gdn_params(layer)
+
+    rows = metadata.num_actual_tokens
+    if rows <= 0:
+        core_attn_out.zero_()
+        maybe_save_kv_layer_to_connector("", [])
+        return
+
+    num_prefills = metadata.num_prefills
+    num_decodes = metadata.num_decodes
+    has_spec = mega.spec_pages is not None
+    nv_local = layer.num_v_heads // layer.tp_size
+
+    # Fast path 1: Pure Speculative Decode (ACLGraph FULL_DECODE_ONLY hot path)
+    if has_spec and num_prefills == 0 and num_decodes == 0:
+        out_buf = ops.mega_gdn_paged_decode(
+            mixed_qkv[:rows],
+            core_attn_out[:rows],
+            b[:rows],
+            a[:rows],
+            conv_w,
+            conv_state,
+            a_log_f32,
+            dt_bias_f32,
+            ssm_state,
+            mega.spec_pages,
+            mega.spec_query_start_loc,
+            mega.spec_num_accepted_tokens,
+            norm_w,
+            global_null,
+        )
+        core_attn_out[:rows].copy_(out_buf)
+        if rows < core_attn_out.size(0):
+            core_attn_out[rows:].zero_()
+        maybe_save_kv_layer_to_connector("", [])
+        return
+
+    # Fast path 2: Pure Prefill (1x8192 or multi-seq packed in 1 launch)
+    if num_prefills > 0 and not has_spec and num_decodes == 0:
+        out_buf = ops.mega_gdn_paged_prefill(
+            mixed_qkv[:rows],
+            b[:rows],
+            a[:rows],
+            core_attn_out[:rows],
+            conv_w,
+            conv_state,
+            a_log_f32,
+            dt_bias_f32,
+            mega.prefill_read_indices,
+            mega.prefill_write_indices,
+            ssm_state,
+            mega.prefill_cu_seqlens,
+            norm_w,
+            mega.prefill_num_chunks * nv_local,
+            global_null,
+        )
+        core_attn_out[:rows].copy_(out_buf)
+        if rows < core_attn_out.size(0):
+            core_attn_out[rows:].zero_()
+        maybe_save_kv_layer_to_connector("", [])
+        return
+
+    # Fast path 3: Pure Non-Speculative Decode (Q=1)
+    if num_decodes > 0 and num_prefills == 0 and not has_spec:
+        out_buf = ops.mega_gdn_paged_decode(
+            mixed_qkv[:rows],
+            core_attn_out[:rows],
+            b[:rows],
+            a[:rows],
+            conv_w,
+            conv_state,
+            a_log_f32,
+            dt_bias_f32,
+            ssm_state,
+            mega.decode_pages,
+            mega.decode_query_start_loc,
+            None,
+            norm_w,
+            global_null,
+        )
+        core_attn_out[:rows].copy_(out_buf)
+        if rows < core_attn_out.size(0):
+            core_attn_out[rows:].zero_()
+        maybe_save_kv_layer_to_connector("", [])
+        return
+
+    # Path 4: Mixed Batch (disjoint index sets -> alias-safe direct z views)
+    ops.CALLS["mixed_batch"] += 1
+    z_in = core_attn_out[:rows]
+    qkv_act = mixed_qkv[:rows]
+    b_act = b[:rows]
+    a_act = a[:rows]
+
+    if has_spec:
+        spec_ids = metadata.spec_token_indx
+        sqkv = qkv_act.index_select(0, spec_ids)
+        if sqkv.shape[0] > 0:
+            sout = ops.mega_gdn_paged_decode(
+                sqkv,
+                z_in.index_select(0, spec_ids),
+                b_act.index_select(0, spec_ids),
+                a_act.index_select(0, spec_ids),
+                conv_w,
+                conv_state,
+                a_log_f32,
+                dt_bias_f32,
+                ssm_state,
+                mega.spec_pages,
+                mega.spec_query_start_loc,
+                mega.spec_num_accepted_tokens,
+                norm_w,
+                global_null,
+            )
+            core_attn_out.index_copy_(0, spec_ids, sout)
+
+    ndecode_toks = metadata.num_decode_tokens if num_decodes > 0 else 0
+    if num_decodes > 0 and ndecode_toks > 0:
+        if has_spec:
+            dec_ids = metadata.non_spec_token_indx[:ndecode_toks]
+            dout = ops.mega_gdn_paged_decode(
+                qkv_act.index_select(0, dec_ids),
+                z_in.index_select(0, dec_ids),
+                b_act.index_select(0, dec_ids),
+                a_act.index_select(0, dec_ids),
+                conv_w,
+                conv_state,
+                a_log_f32,
+                dt_bias_f32,
+                ssm_state,
+                mega.decode_pages,
+                mega.decode_query_start_loc,
+                None,
+                norm_w,
+                global_null,
+            )
+            core_attn_out.index_copy_(0, dec_ids, dout)
+        else:
+            dout = ops.mega_gdn_paged_decode(
+                qkv_act[:ndecode_toks],
+                z_in[:ndecode_toks],
+                b_act[:ndecode_toks],
+                a_act[:ndecode_toks],
+                conv_w,
+                conv_state,
+                a_log_f32,
+                dt_bias_f32,
+                ssm_state,
+                mega.decode_pages,
+                mega.decode_query_start_loc,
+                None,
+                norm_w,
+                global_null,
+            )
+            core_attn_out[:ndecode_toks].copy_(dout)
+
+    if num_prefills > 0:
+        num_matrices = mega.prefill_num_chunks * nv_local
+        if has_spec:
+            pre_ids = metadata.non_spec_token_indx[ndecode_toks:]
+            pqkv = qkv_act.index_select(0, pre_ids)
+            if pqkv.shape[0] > 0:
+                pout = ops.mega_gdn_paged_prefill(
+                    pqkv,
+                    b_act.index_select(0, pre_ids),
+                    a_act.index_select(0, pre_ids),
+                    z_in.index_select(0, pre_ids),
+                    conv_w,
+                    conv_state,
+                    a_log_f32,
+                    dt_bias_f32,
+                    mega.prefill_read_indices,
+                    mega.prefill_write_indices,
+                    ssm_state,
+                    mega.prefill_cu_seqlens,
+                    norm_w,
+                    num_matrices,
+                    global_null,
+                )
+                core_attn_out.index_copy_(0, pre_ids, pout)
+        else:
+            pqkv = qkv_act[ndecode_toks:]
+            if pqkv.shape[0] > 0:
+                pout = ops.mega_gdn_paged_prefill(
+                    pqkv,
+                    b_act[ndecode_toks:],
+                    a_act[ndecode_toks:],
+                    z_in[ndecode_toks:],
+                    conv_w,
+                    conv_state,
+                    a_log_f32,
+                    dt_bias_f32,
+                    mega.prefill_read_indices,
+                    mega.prefill_write_indices,
+                    ssm_state,
+                    mega.prefill_cu_seqlens,
+                    norm_w,
+                    num_matrices,
+                    global_null,
+                )
+                core_attn_out[ndecode_toks:rows].copy_(pout)
+
+    if rows < core_attn_out.size(0):
+        core_attn_out[rows:].zero_()
+    maybe_save_kv_layer_to_connector("", [])
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -125,6 +398,8 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
     def process_weights_and_pack(*args, **kwargs):
         result = process_weights_after_loading(*args, **kwargs)
         _pack_conv_weights(conv1d)
+        if _layer_supports_mega_gdn(layer) and not layer.dt_bias.is_meta:
+            _prepare_mega_gdn_params(layer)
         return result
 
     quant_method.process_weights_after_loading = process_weights_and_pack
@@ -276,6 +551,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return cls._fused_chunk_available
 
     @classmethod
+    def _supports_mega_gdn(cls) -> bool:
+        """Whether the xllm_ops Mega GDN backend is enabled and available."""
+        mode = os.environ.get("VLLM_ASCEND_GDN_BACKEND", "auto").strip().lower()
+        if mode in ("fla", "off", "0", "false"):
+            return False
+        if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
+            return False
+        if get_pcp_group().world_size != 1:
+            return False
+        ops = _get_xllm_mega_gdn_ops()
+        if ops is None:
+            if mode in ("mega", "xllm", "1", "true", "on"):
+                raise RuntimeError(
+                    "VLLM_ASCEND_GDN_BACKEND=mega requested, but xllm_ops is unavailable."
+                )
+            return False
+        return True
+
+    @classmethod
     def _supports_host_metadata_prefill(cls) -> bool:
         """Whether an available fused prefill path only needs host metadata."""
         use_fla_gdn_prefill = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
@@ -365,6 +659,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if _layer_supports_mega_gdn(self):
+            return AscendMegaGDNBackend
         return AscendGDNFusedAttentionBackend
 
     def forward(
@@ -417,13 +713,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
-        # Note: we should not use torch.empty here like other attention backends,
-        # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        use_mega_gdn = _layer_supports_mega_gdn(self)
+        if use_mega_gdn:
+            # Mega GDN fuses RMSNormGated(out, z); pass z in core_attn_out to avoid an extra allocation.
+            core_attn_out = z.contiguous()
+        else:
+            # Note: we should not use torch.empty here like other attention backends,
+            # see discussions in https://github.com/vllm-project/vllm/pull/28182
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
         torch.ops.vllm.qwen_gdn_attention_core(
             mixed_qkv,
@@ -437,12 +738,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
+        if not use_mega_gdn:
+            z_shape_og = z.shape
+            # Reshape input data into 2D tensor
+            core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
         if output is not None:
@@ -464,6 +766,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         if attn_metadata is None:
             # V1 profile run
+            if _layer_supports_mega_gdn(self):
+                core_attn_out.zero_()
             return
 
         # Layerwise KV pool hooks must stay inside the custom op body: the
@@ -477,6 +781,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, dict)
         attn_metadata = attn_metadata[self.prefix]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+
+        mega = getattr(attn_metadata, "mega_gdn_metadata", None)
+        if mega is not None and _layer_supports_mega_gdn(self):
+            _forward_core_mega_gdn(self, mixed_qkv, b, a, core_attn_out, attn_metadata, mega)
+            return
         spec_sequence_masks = attn_metadata.spec_sequence_masks
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
