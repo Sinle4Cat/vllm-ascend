@@ -86,7 +86,11 @@ def _layer_supports_mega_gdn(layer: nn.Module) -> bool:
     if hasattr(layer, "get_state_dtype"):
         try:
             conv_dtype, ssm_dtype = layer.get_state_dtype()
-            state_ok = conv_dtype == torch.bfloat16 and ssm_dtype == torch.float32
+            state_ok = conv_dtype == torch.bfloat16 and ssm_dtype in (
+                torch.float32,
+                torch.bfloat16,
+                torch.float16,
+            )
         except Exception:
             state_ok = False
     enabled = (
