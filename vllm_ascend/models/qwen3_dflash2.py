@@ -27,10 +27,16 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
+from vllm_ascend import envs
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights, resolve_rotation_path
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.spec_decode import (  # noqa: F401
+    dflash2_grouped_conv as _tilelang_dflash2_grouped_conv,
+    dflash2_score_edges as _tilelang_dflash2_score_edges,
+)
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -38,9 +44,33 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
 )
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
+_SUPPORTED_GROUPED_CONV_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_SUPPORTED_SCORE_CODEBOOK_DTYPES = (torch.float16, torch.bfloat16)
+_SUPPORTED_SCORE_UNARY_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_SUPPORTED_SCORE_INDEX_DTYPES = (torch.int64, torch.int32)
 
 
-def _grouped_conv(
+def _get_catlass_dflash2_op(op_name: str):
+    c_ascend = getattr(torch.ops, "_C_ascend", None)
+    if c_ascend is None:
+        return None
+    try:
+        return getattr(c_ascend, op_name)
+    except AttributeError:
+        return None
+
+
+def _resolve_dflash2_ops_backend() -> str:
+    backend = envs.VLLM_ASCEND_DFLASH2_OPS_BACKEND
+    if backend not in ("auto", "catlass", "tilelang", "tilelang_vector", "tilelang_cube", "reference"):
+        raise ValueError(
+            f"Invalid VLLM_ASCEND_DFLASH2_OPS_BACKEND={backend!r}. "
+            "Expected one of: 'auto', 'catlass', 'tilelang', 'tilelang_vector', 'tilelang_cube', 'reference'."
+        )
+    return backend
+
+
+def _grouped_conv_reference(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
@@ -49,6 +79,8 @@ def _grouped_conv(
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
+    if hidden_states.numel() == 0:
+        return torch.empty_like(hidden_states)
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
@@ -65,6 +97,39 @@ def _grouped_conv(
         shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
         output += coefficients[:, tap] * shifted
     return output.flatten(-2)
+
+
+def _grouped_conv(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: int,
+    num_groups: int,
+    group_size: int,
+    taps: int,
+) -> torch.Tensor:
+    backend = _resolve_dflash2_ops_backend()
+    if (
+        backend != "reference"
+        and hidden_states.device.type == "npu"
+        and hidden_states.dtype in _SUPPORTED_GROUPED_CONV_DTYPES
+        and delta.dtype == hidden_states.dtype == base.dtype
+        and hidden_states.stride(1) == 1
+        and delta.stride(2) == 1
+        and base.stride(1) == 1
+        and block_size > 0
+        and group_size > 0
+        and taps > 0
+    ):
+        if backend in ("auto", "catlass"):
+            catlass_op = _get_catlass_dflash2_op("dflash2_grouped_conv")
+            if catlass_op is not None:
+                return catlass_op(hidden_states, delta, base, block_size, group_size)
+        if backend in ("auto", "tilelang", "tilelang_vector", "tilelang_cube") and HAS_TILELANG:
+            return torch.ops.vllm.ascend_dflash2_grouped_conv_tilelang(
+                hidden_states, delta, base, block_size, group_size
+            )
+    return _grouped_conv_reference(hidden_states, delta, base, block_size, num_groups, group_size, taps)
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
@@ -173,7 +238,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         return hidden_states, residual
 
 
-def _score_edges(
+def _score_edges_reference(
     predecessor_table: torch.Tensor,
     successor_table: torch.Tensor,
     candidate_ids: torch.Tensor,
@@ -182,6 +247,10 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
+    if candidate_ids.numel() == 0:
+        return candidate_ids.new_empty((*candidate_ids.shape, top_k), dtype=torch.float32)
+    # Chunked-prefill anchors may be target-only tokens; these drafts are unused.
+    anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
     successors = successor_table[candidate_ids]
     predecessor_ids = torch.cat(
         (
@@ -191,7 +260,72 @@ def _score_edges(
         dim=1,
     )
     predecessors = predecessor_table[predecessor_ids]
-    return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
+    # Match the fused dot: round the weighted predecessor to its input dtype,
+    # then accumulate and add unary logits in FP32 (vLLM #64916).
+    weighted = predecessors * hidden[:, :, None]
+    return unary_logits.float()[:, :, None] + torch.einsum("blpr,blcr->blpc", weighted.float(), successors.float())
+
+
+def _score_edges(
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    top_k: int,
+) -> torch.Tensor:
+    backend = _resolve_dflash2_ops_backend()
+    if (
+        backend != "reference"
+        and candidate_ids.device.type == "npu"
+        and predecessor_table.dtype in _SUPPORTED_SCORE_CODEBOOK_DTYPES
+        and successor_table.dtype == predecessor_table.dtype == hidden.dtype
+        and unary_logits.dtype in _SUPPORTED_SCORE_UNARY_DTYPES
+        and candidate_ids.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and anchor_token_ids.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and predecessor_table.is_contiguous()
+        and successor_table.is_contiguous()
+        and top_k > 0
+        and predecessor_table.shape[1] > 0
+    ):
+        if backend in ("auto", "catlass"):
+            catlass_op = _get_catlass_dflash2_op("dflash2_score_edges")
+            if catlass_op is not None:
+                return catlass_op(
+                    predecessor_table,
+                    successor_table,
+                    candidate_ids,
+                    unary_logits,
+                    hidden,
+                    anchor_token_ids,
+                )
+        if (
+            backend in ("auto", "tilelang", "tilelang_vector", "tilelang_cube")
+            and HAS_TILELANG
+            and candidate_ids.is_contiguous()
+            and unary_logits.is_contiguous()
+            and hidden.is_contiguous()
+        ):
+            tl_mode = "vector" if backend == "tilelang_vector" else ("cube" if backend == "tilelang_cube" else "auto")
+            return torch.ops.vllm.ascend_dflash2_score_edges_tilelang(
+                predecessor_table,
+                successor_table,
+                candidate_ids,
+                unary_logits,
+                hidden,
+                anchor_token_ids,
+                tl_mode,
+            )
+    return _score_edges_reference(
+        predecessor_table,
+        successor_table,
+        candidate_ids,
+        unary_logits,
+        hidden,
+        anchor_token_ids,
+        top_k,
+    )
 
 
 # Context-free calls bypass any internal ACLGraphWrapper's capture/replay.

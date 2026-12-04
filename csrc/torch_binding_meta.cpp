@@ -99,6 +99,38 @@ std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &>
     return {q_out0, kv_cache_out0, q_out1, kv_cache_out1, inner_out};
 }
 
+at::Tensor dflash2_grouped_conv_meta(
+    const at::Tensor &x,
+    const at::Tensor &delta,
+    const at::Tensor &base,
+    int64_t block_size,
+    int64_t group_size)
+{
+    (void)delta;
+    (void)base;
+    (void)block_size;
+    (void)group_size;
+    return at::empty_symint({x.sym_size(0), x.sym_size(1)}, x.options());
+}
+
+at::Tensor dflash2_score_edges_meta(
+    const at::Tensor &predecessor_table,
+    const at::Tensor &successor_table,
+    const at::Tensor &candidate_ids,
+    const at::Tensor &unary_logits,
+    const at::Tensor &hidden,
+    const at::Tensor &anchor_token_ids)
+{
+    (void)predecessor_table;
+    (void)successor_table;
+    (void)unary_logits;
+    (void)hidden;
+    (void)anchor_token_ids;
+    return at::empty_symint(
+        {candidate_ids.sym_size(0), candidate_ids.sym_size(1), candidate_ids.sym_size(2), candidate_ids.sym_size(2)},
+        candidate_ids.options().dtype(at::kFloat));
+}
+
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1817,6 +1849,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
+    // DFlash2 CATLASS C++ kernels
+    ops.impl("dflash2_grouped_conv", &vllm_ascend::meta::dflash2_grouped_conv_meta);
+    ops.impl("dflash2_score_edges", &vllm_ascend::meta::dflash2_score_edges_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

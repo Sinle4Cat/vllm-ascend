@@ -88,4 +88,67 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void dflash2_grouped_conv_impl(
+        AscendType type,
+        void *stream,
+        uint32_t aivNum,
+        void *x,
+        void *delta,
+        void *base,
+        void *out,
+        uint64_t xStrideRow,
+        uint64_t deltaStrideRow,
+        uint64_t deltaStrideTap,
+        uint64_t baseStrideTap,
+        uint64_t outStrideRow,
+        uint32_t numRows,
+        uint32_t numChannels,
+        uint32_t blockSize,
+        uint32_t groupSize,
+        uint32_t taps);
+
+    extern void dflash2_score_edges_impl(
+        AscendType codebookType,
+        void *stream,
+        uint32_t aivNum,
+        void *predTable,
+        void *succTable,
+        void *candIds,
+        void *unary,
+        void *hidden,
+        void *anchor,
+        void *out,
+        uint64_t anchorStride,
+        uint64_t vocabSize,
+        uint32_t batch,
+        uint32_t numSteps,
+        uint32_t topK,
+        uint32_t rank,
+        uint32_t unaryDtypeTag,
+        uint32_t candIsInt32,
+        uint32_t anchorIsInt32);
+
+    extern void dflash2_score_edges_cube_impl(
+        AscendType codebookType,
+        void *stream,
+        uint32_t aicNum,
+        void *predTable,
+        void *succTable,
+        void *candIds,
+        void *unary,
+        void *hidden,
+        void *anchor,
+        void *out,
+        void *wsA,
+        void *wsUnary,
+        uint64_t anchorStride,
+        uint64_t vocabSize,
+        uint32_t batch,
+        uint32_t numSteps,
+        uint32_t topK,
+        uint32_t rank,
+        uint32_t unaryDtypeTag,
+        uint32_t candIsInt32,
+        uint32_t anchorIsInt32);
+
 }

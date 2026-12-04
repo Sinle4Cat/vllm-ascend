@@ -64,6 +64,23 @@ else()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
+    set(CATLASS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/third_party/catlass/include")
+    if(DEFINED ENV{CATLASS_INCLUDE_DIR} AND EXISTS "$ENV{CATLASS_INCLUDE_DIR}")
+        set(CATLASS_INCLUDE_DIR "$ENV{CATLASS_INCLUDE_DIR}")
+    endif()
+    if(EXISTS "${CATLASS_INCLUDE_DIR}")
+        ascendc_include_directories(vllm_ascend_kernels PRIVATE
+            ${CATLASS_INCLUDE_DIR}
+        )
+        ascendc_compile_definitions(vllm_ascend_kernels PRIVATE
+            CATLASS_ARCH=2201
+        )
+    else()
+        message(FATAL_ERROR
+            "CATLASS headers not found at ${CATLASS_INCLUDE_DIR}. "
+            "Initialize csrc/third_party/catlass submodule (e.g. via csrc/build_aclnn.sh) "
+            "or set CATLASS_INCLUDE_DIR.")
+    endif()
 endif()
 
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")

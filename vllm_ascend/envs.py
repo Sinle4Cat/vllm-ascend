@@ -90,6 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Select fused kernel backend for DFlash2 grouped_conv and score_edges on Atlas A2/A3.
+    # Valid values: "auto" (CATLASS C++ -> TileLang -> reference), "catlass",
+    # "tilelang", "tilelang_vector", "tilelang_cube", "reference".
+    "VLLM_ASCEND_DFLASH2_OPS_BACKEND": lambda: os.getenv("VLLM_ASCEND_DFLASH2_OPS_BACKEND", "auto").strip().lower(),
 }
 
 # end-env-vars-definition

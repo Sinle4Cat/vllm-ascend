@@ -77,6 +77,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vllm_ascend {
@@ -726,6 +727,315 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
     });
     cmd.Run();
     return y_out;
+}
+
+uint32_t get_aiv_core_num(int device_id)
+{
+    static std::mutex cache_mutex;
+    static std::unordered_map<int, uint32_t> aiv_cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = aiv_cache.find(device_id);
+        if (it != aiv_cache.end()) {
+            return it->second;
+        }
+    }
+    int64_t aiv_num = 0;
+    TORCH_CHECK(
+        aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS,
+        "aclGetDeviceCapability(ACL_DEVICE_INFO_VECTOR_CORE_NUM) failed on device ",
+        device_id);
+    TORCH_CHECK(aiv_num > 0, "Invalid AIV core count: ", aiv_num);
+    uint32_t result = static_cast<uint32_t>(aiv_num);
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        aiv_cache[device_id] = result;
+    }
+    return result;
+}
+
+static std::pair<at::Tensor, at::Tensor> get_score_edges_cube_workspace(
+    const at::Tensor &ref_tensor,
+    int device_id,
+    void *stream,
+    uint32_t aic_num)
+{
+    struct WsKey {
+        int device_id;
+        void *stream;
+        bool operator==(const WsKey &o) const { return device_id == o.device_id && stream == o.stream; }
+    };
+    struct WsKeyHash {
+        size_t operator()(const WsKey &k) const {
+            return std::hash<int>()(k.device_id) ^ (std::hash<void *>()(k.stream) << 1);
+        }
+    };
+    static std::mutex ws_mutex;
+    static std::unordered_map<WsKey, std::pair<at::Tensor, at::Tensor>, WsKeyHash> ws_cache;
+
+    std::lock_guard<std::mutex> lock(ws_mutex);
+    WsKey key{device_id, stream};
+    auto it = ws_cache.find(key);
+    const int64_t ws_a_bytes = static_cast<int64_t>(aic_num) * 4 * 32 * 256 * 2;
+    const int64_t ws_u_floats = static_cast<int64_t>(aic_num) * 4 * 32;
+    if (it == ws_cache.end() || it->second.first.numel() < ws_a_bytes) {
+        auto opts_u8 = ref_tensor.options().dtype(at::kByte);
+        auto opts_f32 = ref_tensor.options().dtype(at::kFloat);
+        auto pair = std::make_pair(at::empty({ws_a_bytes}, opts_u8), at::empty({ws_u_floats}, opts_f32));
+        ws_cache[key] = pair;
+        return pair;
+    }
+    return it->second;
+}
+
+at::Tensor dflash2_grouped_conv(
+    const at::Tensor &x,
+    const at::Tensor &delta,
+    const at::Tensor &base,
+    int64_t block_size,
+    int64_t group_size)
+{
+    const at::ScalarType scalar_type = x.scalar_type();
+    TORCH_CHECK(
+        scalar_type == torch::kHalf || scalar_type == torch::kBFloat16 || scalar_type == torch::kFloat,
+        "dflash2_grouped_conv supports fp16, bf16, and fp32, got ",
+        scalar_type);
+    TORCH_CHECK(delta.scalar_type() == scalar_type && base.scalar_type() == scalar_type,
+                "dflash2_grouped_conv requires matching dtypes for x, delta, and base");
+    TORCH_CHECK(x.dim() == 2, "x must be 2D [num_rows, num_channels]");
+    TORCH_CHECK(delta.dim() == 3, "delta must be 3D [num_rows, taps, num_groups]");
+    TORCH_CHECK(base.dim() == 2, "base must be 2D [taps, num_channels]");
+    TORCH_CHECK(block_size > 0, "block_size must be positive");
+    TORCH_CHECK(group_size > 0, "group_size must be positive");
+
+    const int64_t num_rows = x.size(0);
+    const int64_t num_channels = x.size(1);
+    const int64_t taps = base.size(0);
+    TORCH_CHECK(num_channels % group_size == 0, "group_size must divide num_channels");
+    const int64_t num_groups = num_channels / group_size;
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 &&
+                    delta.device() == x.device() && base.device() == x.device(),
+                "dflash2_grouped_conv requires x, delta, and base on the same NPU device");
+    TORCH_CHECK(delta.size(0) == num_rows && delta.size(1) == taps && delta.size(2) == num_groups,
+                "delta shape mismatch");
+    TORCH_CHECK(base.size(1) == num_channels, "base channel dimension mismatch");
+
+    const c10_npu::NPUGuard guard(x.device());
+    if (num_rows == 0 || num_channels == 0) {
+        return at::empty({num_rows, num_channels}, x.options());
+    }
+    if (taps == 0) {
+        return at::zeros({num_rows, num_channels}, x.options());
+    }
+    at::Tensor output = at::empty({num_rows, num_channels}, x.options());
+
+    const at::Tensor x_in = (x.stride(1) == 1 && x.stride(0) >= 0) ? x : x.contiguous();
+    const at::Tensor delta_in =
+        (delta.stride(2) == 1 && delta.stride(0) >= 0 && delta.stride(1) >= 0) ? delta : delta.contiguous();
+    const at::Tensor base_in = (base.stride(1) == 1 && base.stride(0) >= 0) ? base : base.contiguous();
+
+    // Keep any newly materialized C++-only contiguous buffers alive until TaskQueue launches the kernel.
+    // These temporary StorageImpls were never exposed to Python, so releasing them on TaskQueue never touches the GIL.
+    std::vector<c10::Storage> temp_storages;
+    if (!x_in.is_same(x)) {
+        temp_storages.push_back(x_in.storage());
+    }
+    if (!delta_in.is_same(delta)) {
+        temp_storages.push_back(delta_in.storage());
+    }
+    if (!base_in.is_same(base)) {
+        temp_storages.push_back(base_in.storage());
+    }
+
+    void *x_ptr = x_in.data_ptr();
+    void *delta_ptr = delta_in.data_ptr();
+    void *base_ptr = base_in.data_ptr();
+    void *out_ptr = output.data_ptr();
+    const uint64_t x_stride_row = static_cast<uint64_t>(x_in.stride(0));
+    const uint64_t delta_stride_row = static_cast<uint64_t>(delta_in.stride(0));
+    const uint64_t delta_stride_tap = static_cast<uint64_t>(delta_in.stride(1));
+    const uint64_t base_stride_tap = static_cast<uint64_t>(base_in.stride(0));
+    const uint64_t out_stride_row = static_cast<uint64_t>(output.stride(0));
+    const uint32_t u_num_rows = static_cast<uint32_t>(num_rows);
+    const uint32_t u_num_channels = static_cast<uint32_t>(num_channels);
+    const uint32_t u_block_size = static_cast<uint32_t>(block_size);
+    const uint32_t u_group_size = static_cast<uint32_t>(group_size);
+    const uint32_t u_taps = static_cast<uint32_t>(taps);
+    const int device_id = static_cast<int>(x.device().index());
+    const uint32_t aiv_num = get_aiv_core_num(device_id);
+    const auto npu_stream = c10_npu::getCurrentNPUStream();
+
+    // Never capture Python-owned at::Tensor objects in SetCustomHandler: PTA executes the handler
+    // on its async TaskQueue thread, where destroying a Python-owned TensorImpl would
+    // acquire the GIL and deadlock with the Python main thread waiting on the queue.
+    at_npu::native::OpCommand cmd;
+    cmd.Name("dflash2_grouped_conv");
+    cmd.SetCustomHandler([scalar_type, npu_stream, aiv_num, x_ptr, delta_ptr, base_ptr, out_ptr,
+                          x_stride_row, delta_stride_row, delta_stride_tap, base_stride_tap, out_stride_row,
+                          u_num_rows, u_num_channels, u_block_size, u_group_size, u_taps,
+                          temp_storages = std::move(temp_storages)]() -> int {
+        const aclrtStream stream = npu_stream.stream(false);
+        auto dtype = get_dtype_from_torch(scalar_type);
+        dflash2_grouped_conv_impl(
+            dtype, stream, aiv_num, x_ptr, delta_ptr, base_ptr, out_ptr,
+            x_stride_row, delta_stride_row, delta_stride_tap, base_stride_tap, out_stride_row,
+            u_num_rows, u_num_channels, u_block_size, u_group_size, u_taps);
+        return 0;
+    });
+    cmd.Run();
+    return output;
+}
+
+at::Tensor dflash2_score_edges(
+    const at::Tensor &predecessor_table,
+    const at::Tensor &successor_table,
+    const at::Tensor &candidate_ids,
+    const at::Tensor &unary_logits,
+    const at::Tensor &hidden,
+    const at::Tensor &anchor_token_ids)
+{
+    const at::ScalarType codebook_type = predecessor_table.scalar_type();
+    TORCH_CHECK(
+        codebook_type == torch::kHalf || codebook_type == torch::kBFloat16,
+        "dflash2_score_edges supports fp16 and bf16 codebooks, got ",
+        codebook_type);
+    TORCH_CHECK(successor_table.scalar_type() == codebook_type && hidden.scalar_type() == codebook_type,
+                "predecessor_table, successor_table, and hidden must share dtype");
+    const at::ScalarType unary_type = unary_logits.scalar_type();
+    TORCH_CHECK(
+        unary_type == torch::kFloat || unary_type == torch::kHalf || unary_type == torch::kBFloat16,
+        "unary_logits must be fp32, fp16, or bf16");
+    TORCH_CHECK(
+        candidate_ids.scalar_type() == torch::kLong || candidate_ids.scalar_type() == torch::kInt,
+        "candidate_ids must be int64 or int32");
+    TORCH_CHECK(
+        anchor_token_ids.scalar_type() == torch::kLong || anchor_token_ids.scalar_type() == torch::kInt,
+        "anchor_token_ids must be int64 or int32");
+
+    TORCH_CHECK(predecessor_table.device().type() == c10::DeviceType::PrivateUse1 &&
+                    successor_table.device() == predecessor_table.device() &&
+                    candidate_ids.device() == predecessor_table.device() &&
+                    unary_logits.device() == predecessor_table.device() &&
+                    hidden.device() == predecessor_table.device() &&
+                    anchor_token_ids.device() == predecessor_table.device(),
+                "dflash2_score_edges requires all inputs on the same NPU device");
+    TORCH_CHECK(predecessor_table.dim() == 2 && successor_table.dim() == 2,
+                "codebook tables must be 2D [vocab_size, rank]");
+    TORCH_CHECK(predecessor_table.sizes() == successor_table.sizes(),
+                "predecessor_table and successor_table shapes must match");
+    TORCH_CHECK(candidate_ids.dim() == 3 && unary_logits.dim() == 3 && hidden.dim() == 3,
+                "candidate_ids, unary_logits, and hidden must be 3D");
+    TORCH_CHECK(anchor_token_ids.dim() == 1, "anchor_token_ids must be 1D [batch]");
+
+    const int64_t vocab_size = predecessor_table.size(0);
+    const int64_t rank = predecessor_table.size(1);
+    const int64_t batch = candidate_ids.size(0);
+    const int64_t steps = candidate_ids.size(1);
+    const int64_t top_k = candidate_ids.size(2);
+    TORCH_CHECK(unary_logits.sizes() == candidate_ids.sizes(), "unary_logits shape mismatch");
+    TORCH_CHECK(hidden.size(0) == batch && hidden.size(1) == steps && hidden.size(2) == rank,
+                "hidden shape mismatch");
+    TORCH_CHECK(anchor_token_ids.size(0) == batch, "anchor_token_ids batch mismatch");
+
+    const c10_npu::NPUGuard guard(candidate_ids.device());
+    if (batch == 0 || steps == 0 || top_k == 0) {
+        return at::empty({batch, steps, top_k, top_k}, candidate_ids.options().dtype(at::kFloat));
+    }
+    TORCH_CHECK(vocab_size > 0, "predecessor_table/successor_table vocab_size must be positive");
+    if (rank == 0) {
+        return unary_logits.to(at::kFloat)
+            .unsqueeze(2)
+            .expand({batch, steps, top_k, top_k})
+            .contiguous();
+    }
+    at::Tensor output = at::empty({batch, steps, top_k, top_k}, candidate_ids.options().dtype(at::kFloat));
+
+    const at::Tensor pred_contig = predecessor_table.contiguous();
+    const at::Tensor succ_contig = successor_table.contiguous();
+    const at::Tensor cand_contig = candidate_ids.contiguous();
+    const at::Tensor unary_contig = unary_logits.contiguous();
+    const at::Tensor hidden_contig = hidden.contiguous();
+    const at::Tensor anchor_in =
+        (anchor_token_ids.stride(0) >= 0) ? anchor_token_ids : anchor_token_ids.contiguous();
+
+    std::vector<c10::Storage> temp_storages;
+    if (!pred_contig.is_same(predecessor_table)) temp_storages.push_back(pred_contig.storage());
+    if (!succ_contig.is_same(successor_table)) temp_storages.push_back(succ_contig.storage());
+    if (!cand_contig.is_same(candidate_ids)) temp_storages.push_back(cand_contig.storage());
+    if (!unary_contig.is_same(unary_logits)) temp_storages.push_back(unary_contig.storage());
+    if (!hidden_contig.is_same(hidden)) temp_storages.push_back(hidden_contig.storage());
+    if (!anchor_in.is_same(anchor_token_ids)) temp_storages.push_back(anchor_in.storage());
+
+    void *pred_ptr = pred_contig.data_ptr();
+    void *succ_ptr = succ_contig.data_ptr();
+    void *cand_ptr = cand_contig.data_ptr();
+    void *unary_ptr = unary_contig.data_ptr();
+    void *hidden_ptr = hidden_contig.data_ptr();
+    void *anchor_ptr = anchor_in.data_ptr();
+    void *out_ptr = output.data_ptr();
+
+    const uint64_t anchor_stride = static_cast<uint64_t>(anchor_in.stride(0));
+    const uint64_t u_vocab_size = static_cast<uint64_t>(vocab_size);
+    const uint32_t u_batch = static_cast<uint32_t>(batch);
+    const uint32_t u_steps = static_cast<uint32_t>(steps);
+    const uint32_t u_top_k = static_cast<uint32_t>(top_k);
+    const uint32_t u_rank = static_cast<uint32_t>(rank);
+    const uint32_t unary_dtype_tag =
+        (unary_type == torch::kFloat) ? 0U : ((unary_type == torch::kHalf) ? 1U : 2U);
+    const uint32_t cand_is_int32 = (cand_contig.scalar_type() == torch::kInt) ? 1U : 0U;
+    const uint32_t anchor_is_int32 = (anchor_in.scalar_type() == torch::kInt) ? 1U : 0U;
+
+    const int device_id = static_cast<int>(candidate_ids.device().index());
+    const uint32_t aiv_num = get_aiv_core_num(device_id);
+    const uint32_t aic_num = (aiv_num >= 2) ? (aiv_num / 2) : 1U;
+    const auto npu_stream = c10_npu::getCurrentNPUStream();
+    aclrtStream stream_key = npu_stream.stream(false);
+
+    const uint64_t total_pos = static_cast<uint64_t>(batch) * static_cast<uint64_t>(steps);
+    const bool cube_eligible = (top_k >= 16) && ((top_k % 8) == 0) && (rank >= 16) && ((rank % 16) == 0);
+    const bool use_cube = cube_eligible && ((top_k > 16) || (rank > 128) || (total_pos > aiv_num));
+
+    if (use_cube) {
+        auto ws_pair = get_score_edges_cube_workspace(candidate_ids, device_id, stream_key, aic_num);
+        void *ws_a_ptr = ws_pair.first.data_ptr();
+        void *ws_unary_ptr = ws_pair.second.data_ptr();
+
+        at_npu::native::OpCommand cmd;
+        cmd.Name("dflash2_score_edges_cube");
+        cmd.SetCustomHandler([codebook_type, npu_stream, aic_num,
+                              pred_ptr, succ_ptr, cand_ptr, unary_ptr, hidden_ptr, anchor_ptr, out_ptr,
+                              ws_a_ptr, ws_unary_ptr, anchor_stride, u_vocab_size, u_batch, u_steps,
+                              u_top_k, u_rank, unary_dtype_tag, cand_is_int32, anchor_is_int32,
+                              temp_storages = std::move(temp_storages)]() -> int {
+            const aclrtStream stream = npu_stream.stream(false);
+            auto dtype = get_dtype_from_torch(codebook_type);
+            dflash2_score_edges_cube_impl(
+                dtype, stream, aic_num, pred_ptr, succ_ptr, cand_ptr, unary_ptr, hidden_ptr, anchor_ptr,
+                out_ptr, ws_a_ptr, ws_unary_ptr, anchor_stride, u_vocab_size, u_batch, u_steps,
+                u_top_k, u_rank, unary_dtype_tag, cand_is_int32, anchor_is_int32);
+            return 0;
+        });
+        cmd.Run();
+        return output;
+    }
+
+    at_npu::native::OpCommand cmd;
+    cmd.Name("dflash2_score_edges");
+    cmd.SetCustomHandler([codebook_type, npu_stream, aiv_num, pred_ptr, succ_ptr, cand_ptr,
+                          unary_ptr, hidden_ptr, anchor_ptr, out_ptr, anchor_stride, u_vocab_size,
+                          u_batch, u_steps, u_top_k, u_rank, unary_dtype_tag,
+                          cand_is_int32, anchor_is_int32,
+                          temp_storages = std::move(temp_storages)]() -> int {
+        const aclrtStream stream = npu_stream.stream(false);
+        auto dtype = get_dtype_from_torch(codebook_type);
+        dflash2_score_edges_impl(
+            dtype, stream, aiv_num, pred_ptr, succ_ptr, cand_ptr, unary_ptr, hidden_ptr, anchor_ptr,
+            out_ptr, anchor_stride, u_vocab_size, u_batch, u_steps, u_top_k, u_rank,
+            unary_dtype_tag, cand_is_int32, anchor_is_int32);
+        return 0;
+    });
+    cmd.Run();
+    return output;
 }
 #endif
 
@@ -3058,6 +3368,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+
+    ops.def("dflash2_grouped_conv(Tensor x, Tensor delta, Tensor base, int block_size, int group_size) -> Tensor");
+    ops.impl("dflash2_grouped_conv", torch::kPrivateUse1, &vllm_ascend::dflash2_grouped_conv);
+
+    ops.def(
+        "dflash2_score_edges(Tensor predecessor_table, Tensor successor_table, Tensor candidate_ids,"
+        "                    Tensor unary_logits, Tensor hidden, Tensor anchor_token_ids) -> Tensor");
+    ops.impl("dflash2_score_edges", torch::kPrivateUse1, &vllm_ascend::dflash2_score_edges);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
