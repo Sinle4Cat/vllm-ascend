@@ -31,6 +31,7 @@ HAS_CATLASS_DFLASH2 = (
     _get_catlass_dflash2_op("dflash2_grouped_conv") is not None
     and _get_catlass_dflash2_op("dflash2_score_edges") is not None
 )
+HAS_CATLASS_SCORE_AND_WALK = _get_catlass_dflash2_op("dflash2_score_and_walk") is not None
 
 
 def _check_precision(actual: torch.Tensor, golden: torch.Tensor, dtype: torch.dtype) -> tuple[bool, float, float]:
@@ -237,6 +238,217 @@ def test_catlass_aclgraph_replay_and_fullgraph_compile(monkeypatch):
             assert ok, f"ACLGraph replay mismatch on {shape_cfg}: ratio={ratio}, max_abs={max_abs}"
 
 
+def _score_and_walk_greedy_reference(
+    pred_cpu: torch.Tensor,
+    succ_cpu: torch.Tensor,
+    cand_cpu: torch.Tensor,
+    unary_cpu: torch.Tensor,
+    hidden_cpu: torch.Tensor,
+    anc_cpu: torch.Tensor,
+    req_state_cpu: torch.Tensor,
+    init_tokens_cpu: torch.Tensor,
+    init_scores_cpu: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batch, steps, top_k = cand_cpu.shape
+    vocab_size, rank = pred_cpu.shape
+    tokens_out = init_tokens_cpu.clone()
+    scores_out = init_scores_cpu.clone()
+    for b in range(batch):
+        if int(req_state_cpu[b * steps].item()) < 0:
+            continue
+        prev = 0
+        for s in range(steps):
+            if s == 0:
+                p_id = max(0, min(vocab_size - 1, int(anc_cpu[b].item())))
+            else:
+                p_id = max(0, min(vocab_size - 1, int(cand_cpu[b, s - 1, prev].item())))
+            c_ids = cand_cpu[b, s].long().clamp(0, vocab_size - 1)
+            row = unary_cpu[b, s].float()
+            if rank > 0:
+                weighted = (pred_cpu[p_id] * hidden_cpu[b, s]).to(pred_cpu.dtype).float()
+                row = row + (succ_cpu[c_ids].float() @ weighted)
+            scores_out[b, s] = row
+            nan_mask = torch.isnan(row)
+            if nan_mask.any():
+                choice = int(torch.nonzero(nan_mask, as_tuple=False)[0].item())
+            else:
+                choice = int(torch.argmax(row).item())
+            tokens_out[b, s] = int(cand_cpu[b, s, choice].item())
+            prev = choice
+    return tokens_out, scores_out
+
+
+@pytest.mark.skipif(not HAS_CATLASS_SCORE_AND_WALK, reason="CATLASS C++ dflash2_score_and_walk not built")
+@pytest.mark.parametrize("codebook_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("unary_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("idx_dtype", [torch.int64, torch.int32])
+@pytest.mark.parametrize(
+    "batch,steps,top_k,rank",
+    [
+        (4, 7, 16, 256),
+        (8, 8, 16, 128),
+        (2, 4, 32, 256),
+        (2, 4, 13, 80),
+        (2, 3, 48, 320),
+        (2, 4, 16, 0),
+        (2, 70, 8, 64),
+    ],
+)
+def test_score_and_walk_npu_greedy(codebook_dtype, unary_dtype, idx_dtype, batch, steps, top_k, rank):
+    op = _get_catlass_dflash2_op("dflash2_score_and_walk")
+    gen = torch.Generator().manual_seed(42 + batch + steps + top_k + rank)
+    vocab = 257
+    pred_cpu = (torch.randn(vocab, rank, generator=gen, dtype=torch.float32) * 0.1).to(codebook_dtype)
+    succ_cpu = (torch.randn(vocab, rank, generator=gen, dtype=torch.float32) * 0.1).to(codebook_dtype)
+    cand_cpu = torch.randint(0, vocab, (batch, steps, top_k), generator=gen, dtype=idx_dtype)
+    unary_cpu = (torch.randn(batch, steps, top_k, generator=gen, dtype=torch.float32) * 0.5).to(unary_dtype)
+    hidden_cpu = (torch.randn(batch, steps, rank, generator=gen, dtype=torch.float32) * 0.1).to(codebook_dtype)
+    raw_anc = torch.randint(-3, 2 * vocab, (batch * 8,), generator=gen, dtype=idx_dtype)
+    anc_cpu = raw_anc[::8]
+    req_state_cpu = torch.arange(batch, dtype=idx_dtype).repeat_interleave(steps)
+    if batch >= 2:
+        req_state_cpu[steps : 2 * steps] = -1
+    sample_pos_cpu = torch.arange(1, batch * steps + 1, dtype=idx_dtype)
+    temp_cpu = torch.zeros(batch, dtype=torch.float32)
+    seeds_cpu = torch.arange(batch, dtype=torch.int64)
+    # Oversized persistent buffers mimicking DFlash2Speculator max_num_reqs > batch
+    init_tokens_cpu = torch.full((batch + 2, steps), -777, dtype=torch.int64)
+    init_scores_cpu = torch.full((batch + 2, steps, top_k), -99.0, dtype=torch.float32)
+
+    ref_tokens, ref_scores = _score_and_walk_greedy_reference(
+        pred_cpu, succ_cpu, cand_cpu, unary_cpu, hidden_cpu, anc_cpu, req_state_cpu, init_tokens_cpu, init_scores_cpu
+    )
+    tokens_npu = init_tokens_cpu.to("npu")
+    scores_npu = init_scores_cpu.to("npu")
+    op(
+        pred_cpu.to("npu"),
+        succ_cpu.to("npu"),
+        cand_cpu.to("npu"),
+        unary_cpu.to("npu"),
+        hidden_cpu.to("npu"),
+        raw_anc.to("npu")[::8],
+        sample_pos_cpu.to("npu"),
+        req_state_cpu.to("npu"),
+        temp_cpu.to("npu"),
+        seeds_cpu.to("npu"),
+        tokens_npu,
+        scores_npu,
+        False,
+    )
+    torch.npu.synchronize()
+    assert torch.equal(tokens_npu.cpu(), ref_tokens)
+    passed, ratio, max_abs = _check_precision(scores_npu, ref_scores, codebook_dtype)
+    assert passed, f"dflash2_score_and_walk scores failed: ratio={ratio:.6f}, max_abs={max_abs:.6e}"
+
+
+@pytest.mark.skipif(not HAS_CATLASS_SCORE_AND_WALK, reason="CATLASS C++ dflash2_score_and_walk not built")
+def test_score_and_walk_npu_special_cases_and_probabilistic():
+    op = _get_catlass_dflash2_op("dflash2_score_and_walk")
+    # 1. NaN beats +inf in greedy, lowest-index wins tie, invalid -1 row untouched
+    pred = torch.zeros(16, 16, device="npu", dtype=torch.bfloat16)
+    succ = torch.zeros(16, 16, device="npu", dtype=torch.bfloat16)
+    hidden = torch.zeros(3, 1, 16, device="npu", dtype=torch.bfloat16)
+    cand = torch.tensor([[[1, 2, 3, 4]], [[5, 6, 7, 8]], [[9, 10, 11, 12]]], device="npu", dtype=torch.int64)
+    unary = torch.tensor(
+        [[[1.0, float("inf"), float("nan"), 9.0]], [[3.0, 5.0, 5.0, 2.0]], [[1.0, 2.0, 3.0, 4.0]]],
+        device="npu",
+        dtype=torch.float32,
+    )
+    anchors = torch.zeros(3, device="npu", dtype=torch.int64)
+    pos = torch.ones(3, device="npu", dtype=torch.int32)
+    req_state = torch.tensor([0, 1, -1], device="npu", dtype=torch.int32)
+    temp = torch.zeros(3, device="npu", dtype=torch.float32)
+    seeds = torch.arange(3, device="npu", dtype=torch.int64)
+    tokens = torch.full((3, 1), -55, device="npu", dtype=torch.int64)
+    scores = torch.full((3, 1, 4), -88.0, device="npu", dtype=torch.float32)
+
+    op(pred, succ, cand, unary, hidden, anchors, pos, req_state, temp, seeds, tokens, scores, False)
+    torch.npu.synchronize()
+    assert tokens.cpu().tolist() == [[3], [6], [-55]]
+    assert torch.equal(scores[2].cpu(), torch.full((1, 4), -88.0))
+
+    # 2. Probabilistic Gumbel distribution matches softmax(scores / temp)
+    batch, steps, top_k, rank, vocab = 4096, 2, 2, 16, 64
+    gen = torch.Generator().manual_seed(123)
+    pred_p = (torch.randn(vocab, rank, generator=gen) * 0.2).to(torch.bfloat16).to("npu")
+    succ_p = (torch.randn(vocab, rank, generator=gen) * 0.2).to(torch.bfloat16).to("npu")
+    hidden_p = (torch.randn(1, steps, rank, generator=gen) * 0.2).to(torch.bfloat16).expand(batch, -1, -1).contiguous().to("npu")
+    cand_p = torch.tensor([[[10, 20], [30, 40]]], dtype=torch.int64).expand(batch, -1, -1).contiguous().to("npu")
+    unary_p = torch.tensor([[[0.2, 0.8], [-0.3, 0.5]]], dtype=torch.float32).expand(batch, -1, -1).contiguous().to("npu")
+    anc_p = torch.full((batch,), 5, device="npu", dtype=torch.int64)
+    pos_p = torch.arange(1, batch * steps + 1, device="npu", dtype=torch.int32)
+    rs_p = torch.arange(batch, device="npu", dtype=torch.int32).repeat_interleave(steps)
+    seeds_p = torch.arange(batch, device="npu", dtype=torch.int64) * 17 + 3
+
+    for temp_val in (0.5, 1.0, 2.0):
+        temp_p = torch.full((batch,), temp_val, device="npu", dtype=torch.float32)
+        tok_p = torch.empty((batch, steps), device="npu", dtype=torch.int64)
+        sc_p = torch.empty((batch, steps, top_k), device="npu", dtype=torch.float32)
+        op(pred_p, succ_p, cand_p, unary_p, hidden_p, anc_p, pos_p, rs_p, temp_p, seeds_p, tok_p, sc_p, True)
+        torch.npu.synchronize()
+        expected_p0 = torch.softmax(sc_p[0, 0].cpu() / temp_val, dim=-1)[1].item()
+        empirical_p0 = (tok_p[:, 0].cpu() == 20).float().mean().item()
+        assert abs(empirical_p0 - expected_p0) < 0.03, f"temp={temp_val}: emp={empirical_p0} exp={expected_p0}"
+
+
+@pytest.mark.skipif(not HAS_CATLASS_SCORE_AND_WALK, reason="CATLASS C++ dflash2_score_and_walk not built")
+def test_score_and_walk_npu_aclgraph_replay():
+    op = _get_catlass_dflash2_op("dflash2_score_and_walk")
+    batch, steps, top_k, rank, vocab = 8, 7, 16, 256, 257
+    gen = torch.Generator().manual_seed(99)
+    pred = (torch.randn(vocab, rank, generator=gen) * 0.1).to(torch.bfloat16).to("npu")
+    succ = (torch.randn(vocab, rank, generator=gen) * 0.1).to(torch.bfloat16).to("npu")
+    cand = torch.randint(0, vocab, (batch, steps, top_k), generator=gen, dtype=torch.int64).to("npu")
+    unary = (torch.randn(batch, steps, top_k, generator=gen) * 0.5).to("npu")
+    hidden = (torch.randn(batch, steps, rank, generator=gen) * 0.1).to(torch.bfloat16).to("npu")
+    anchors = torch.randint(0, vocab, (batch,), generator=gen, dtype=torch.int64).to("npu")
+    pos = torch.arange(1, batch * steps + 1, device="npu", dtype=torch.int32)
+    req_state = torch.arange(batch, device="npu", dtype=torch.int32).repeat_interleave(steps)
+    temp = torch.zeros(batch, device="npu", dtype=torch.float32)
+    seeds = torch.arange(batch, device="npu", dtype=torch.int64)
+    tokens = torch.full((batch, steps), -111, device="npu", dtype=torch.int64)
+    scores = torch.full((batch, steps, top_k), -22.0, device="npu", dtype=torch.float32)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(3):
+            op(pred, succ, cand, unary, hidden, anchors, pos, req_state, temp, seeds, tokens, scores, False)
+    torch.npu.current_stream().wait_stream(stream)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        op(pred, succ, cand, unary, hidden, anchors, pos, req_state, temp, seeds, tokens, scores, False)
+
+    pred_cpu, succ_cpu, hidden_cpu = pred.cpu(), succ.cpu(), hidden.cpu()
+    for step_idx in range(5):
+        cand.copy_(torch.randint(0, vocab, cand.shape, device="npu", dtype=torch.int64))
+        anchors.copy_(torch.randint(-2, vocab + 5, anchors.shape, device="npu", dtype=torch.int64))
+        unary.add_(0.05 * (step_idx + 1))
+        rs_cpu = torch.arange(batch, dtype=torch.int32).repeat_interleave(steps)
+        if step_idx % 2 == 1:
+            rs_cpu[(batch - 2) * steps :] = -1
+        req_state.copy_(rs_cpu.to("npu"))
+        tokens.fill_(-111)
+        scores.fill_(-22.0)
+        graph.replay()
+        torch.npu.synchronize()
+        ref_tok, ref_sc = _score_and_walk_greedy_reference(
+            pred_cpu,
+            succ_cpu,
+            cand.cpu(),
+            unary.cpu(),
+            hidden_cpu,
+            anchors.cpu(),
+            rs_cpu,
+            torch.full((batch, steps), -111, dtype=torch.int64),
+            torch.full((batch, steps, top_k), -22.0, dtype=torch.float32),
+        )
+        assert torch.equal(tokens.cpu(), ref_tok), f"ACLGraph replay token mismatch at step {step_idx}"
+        ok, ratio, max_abs = _check_precision(scores, ref_sc, torch.bfloat16)
+        assert ok, f"ACLGraph replay scores mismatch at step {step_idx}: ratio={ratio}, max_abs={max_abs}"
+
+
 def _run_cli(level: str) -> int:
     if HAS_TILELANG:
         import tilelang
@@ -288,6 +500,15 @@ def _run_cli(level: str) -> int:
         run_cases(conv_l0, score_l0, "L0")
     if level in ("l1", "all"):
         run_cases(conv_l1, score_l1, "L1")
+    if HAS_CATLASS_SCORE_AND_WALK and level in ("l0", "l1", "all"):
+        walk_cases = [(4, 7, 16, 256, torch.bfloat16)] if level == "l0" else [(4, 7, 16, 256, torch.bfloat16), (2, 3, 48, 320, torch.float16)]
+        for batch, steps, k, r, dt in walk_cases:
+            test_score_and_walk_npu_greedy(dt, torch.float32, torch.int64, batch, steps, k, r)
+            print(f"[PRECISION_PASS] {level.upper()} catlass score_and_walk {(batch, steps, k, r, dt)}")
+        if level in ("l1", "all"):
+            test_score_and_walk_npu_special_cases_and_probabilistic()
+            test_score_and_walk_npu_aclgraph_replay()
+            print("[PRECISION_PASS] catlass score_and_walk special/probabilistic/aclgraph")
     if level in ("boundary", "all"):
         for backend in backends:
             if backend == "tilelang_cube":

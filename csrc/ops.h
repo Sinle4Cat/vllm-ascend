@@ -151,4 +151,33 @@ namespace vllm_ascend {
         uint32_t candIsInt32,
         uint32_t anchorIsInt32);
 
+    extern void dflash2_score_and_walk_impl(
+        AscendType codebookType,
+        void *stream,
+        uint32_t aivNum,
+        void *predTable,
+        void *succTable,
+        void *candIds,
+        void *unary,
+        void *hidden,
+        void *anchor,
+        void *samplePos,
+        void *reqState,
+        void *temperature,
+        void *seeds,
+        void *draftTokens,
+        void *realizedScores,
+        uint64_t anchorStride,
+        uint64_t vocabSize,
+        uint32_t batch,
+        uint32_t numSteps,
+        uint32_t topK,
+        uint32_t rank,
+        uint32_t unaryDtypeTag,
+        uint32_t candIsInt32,
+        uint32_t anchorIsInt32,
+        uint32_t samplePosIsInt32,
+        uint32_t reqStateIsInt32,
+        uint32_t sampleProbabilistic);
+
 }

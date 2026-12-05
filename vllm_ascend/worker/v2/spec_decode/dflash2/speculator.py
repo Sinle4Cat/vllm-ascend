@@ -15,6 +15,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import Any
+
+import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
@@ -126,3 +130,102 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        inner_model = getattr(self.model, "model", None)
+        selector = getattr(inner_model, "candidate_selector", None)
+        if selector is None or not hasattr(selector, "score_and_walk") or getattr(self, "use_fp64_gumbel", False):
+            super()._generate_draft(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+            return
+
+        last_hidden_states = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        num_sample = num_reqs * self.num_speculative_steps
+        hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
+            num_reqs, self.num_speculative_steps, -1
+        )
+        candidate_ids, unary_logits = self.model.compute_candidates(hidden_states.flatten(0, 1))
+        top_k = getattr(self, "top_k", None)
+        if top_k is None:
+            top_k = self.selector_top_k
+        candidate_ids = candidate_ids.view(num_reqs, self.num_speculative_steps, top_k)
+        unary_logits = unary_logits.view_as(candidate_ids)
+
+        anchor_token_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req : self.num_query_per_req]
+        sampler = getattr(self, "candidate_sampler", None)
+        realized_scores = sampler.scores if sampler is not None else self._selector_scores
+
+        fused = selector.score_and_walk(
+            candidate_ids,
+            unary_logits,
+            hidden_states,
+            anchor_token_ids,
+            self.sample_pos,
+            self.sample_idx_mapping,
+            self.temperature,
+            self.seeds,
+            self.draft_tokens,
+            realized_scores,
+            self.draft_logits is not None,
+        )
+        if fused:
+            if self.draft_logits is not None:
+                cand_contig = candidate_ids.contiguous()
+                if sampler is not None:
+                    sampler._cache_draft_logits(
+                        cand_contig,
+                        num_sample,
+                        self.sample_idx_mapping.contiguous(),
+                        self.draft_logits,
+                    )
+                else:
+                    self._cache_draft_logits(cand_contig, num_sample)
+        else:
+            if hasattr(self, "_score_candidates"):
+                scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+            else:
+                scores = selector(candidate_ids, unary_logits, hidden_states, anchor_token_ids)
+            if sampler is not None:
+                sampler.sample(
+                    candidate_ids,
+                    scores,
+                    num_reqs,
+                    self.sample_pos,
+                    self.sample_idx_mapping,
+                    self.temperature,
+                    self.seeds,
+                    self.draft_tokens,
+                    self.draft_logits,
+                    self.use_fp64_gumbel,
+                )
+            else:
+                self._sample_path(candidate_ids, scores, num_reqs)
+                if self.draft_logits is not None:
+                    self._cache_draft_logits(candidate_ids, num_sample)
+
+        if getattr(self, "enable_adaptive_verification", False):
+            self._maybe_predict_acceptance(
+                realized_scores[:num_reqs].flatten(0, 1),
+                self.sample_idx_mapping[:num_sample],
+                self.sample_col[:num_sample],
+            )

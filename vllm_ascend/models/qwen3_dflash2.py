@@ -44,6 +44,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
 )
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
+_MAX_FUSED_WALK_TOP_K = 256
 _SUPPORTED_GROUPED_CONV_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_SCORE_CODEBOOK_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_SCORE_UNARY_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -328,6 +329,47 @@ def _score_edges(
     )
 
 
+def _can_use_catlass_score_and_walk(
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden_dtype: torch.dtype,
+    anchor_token_ids: torch.Tensor,
+    sample_pos: torch.Tensor,
+    req_state_idx: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    realized_scores: torch.Tensor,
+    top_k: int,
+) -> bool:
+    backend = _resolve_dflash2_ops_backend()
+    if backend not in ("auto", "catlass"):
+        return False
+    if _get_catlass_dflash2_op("dflash2_score_and_walk") is None:
+        return False
+    return (
+        candidate_ids.device.type == "npu"
+        and predecessor_table.dtype in _SUPPORTED_SCORE_CODEBOOK_DTYPES
+        and successor_table.dtype == predecessor_table.dtype == hidden_dtype
+        and unary_logits.dtype in _SUPPORTED_SCORE_UNARY_DTYPES
+        and candidate_ids.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and anchor_token_ids.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and sample_pos.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and req_state_idx.dtype in _SUPPORTED_SCORE_INDEX_DTYPES
+        and temperature.dtype == torch.float32
+        and seeds.dtype == torch.int64
+        and draft_tokens.dtype == torch.int64
+        and draft_tokens.is_contiguous()
+        and realized_scores.dtype == torch.float32
+        and realized_scores.is_contiguous()
+        and predecessor_table.is_contiguous()
+        and successor_table.is_contiguous()
+        and 0 < top_k <= _MAX_FUSED_WALK_TOP_K
+    )
+
+
 # Context-free calls bypass any internal ACLGraphWrapper's capture/replay.
 # Compiled device operations still participate in an active outer draft capture.
 @support_torch_compile
@@ -379,6 +421,63 @@ class CandidateSelector(nn.Module):
             anchor_token_ids,
             self.top_k,
         )
+
+    def score_and_walk(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        sample_pos: torch.Tensor,
+        req_state_idx: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        realized_scores: torch.Tensor,
+        sample_probabilistic: bool,
+    ) -> bool:
+        """Run fused CATLASS single-predecessor edge scoring + path walk in-place.
+
+        Returns True when the fused kernel executed; returns False so callers can
+        fall back cleanly to separate score_edges + _selector_walk_kernel.
+        """
+        if not _can_use_catlass_score_and_walk(
+            self.predecessor_codebook,
+            self.successor_codebook,
+            candidate_ids,
+            unary_logits,
+            hidden_states.dtype,
+            anchor_token_ids,
+            sample_pos,
+            req_state_idx,
+            temperature,
+            seeds,
+            draft_tokens,
+            realized_scores,
+            self.top_k,
+        ):
+            return False
+        catlass_op = _get_catlass_dflash2_op("dflash2_score_and_walk")
+        if catlass_op is None:
+            return False
+        hidden = self.hidden_projection(hidden_states.flatten(0, 1))
+        hidden = hidden.view(*hidden_states.shape[:-1], -1)
+        catlass_op(
+            self.predecessor_codebook,
+            self.successor_codebook,
+            candidate_ids,
+            unary_logits,
+            hidden,
+            anchor_token_ids,
+            sample_pos,
+            req_state_idx,
+            temperature,
+            seeds,
+            draft_tokens,
+            realized_scores,
+            sample_probabilistic,
+        )
+        return True
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):

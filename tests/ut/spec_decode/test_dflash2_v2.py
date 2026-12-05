@@ -504,6 +504,67 @@ def test_selector_scores_without_forward_context():
     selector.assert_called_once()
 
 
+@pytest.mark.parametrize("fused_ok", [True, False])
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_dflash2_generate_draft_fused_walk_and_fallback(fused_ok, probabilistic):
+    num_reqs, num_steps, top_k, hidden_size = 2, 3, 4, 8
+    num_query = num_steps + 1
+    speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    speculator.num_speculative_steps = num_steps
+    speculator.num_query_per_req = num_query
+    speculator.top_k = top_k
+    speculator.use_fp64_gumbel = False
+    speculator.enable_adaptive_verification = True
+    speculator.sample_indices = torch.arange(num_reqs * num_steps, dtype=torch.int64)
+    speculator.sample_pos = torch.arange(num_reqs * num_steps, dtype=torch.int32)
+    speculator.sample_idx_mapping = torch.arange(num_reqs * num_steps, dtype=torch.int32)
+    speculator.sample_col = torch.arange(num_reqs * num_steps, dtype=torch.int32)
+    speculator.temperature = torch.zeros(num_reqs, dtype=torch.float32)
+    speculator.seeds = torch.zeros(num_reqs, dtype=torch.int64)
+    speculator.draft_tokens = torch.zeros(num_reqs, num_steps, dtype=torch.int64)
+    speculator.draft_logits = torch.zeros(num_reqs, num_steps, 16) if probabilistic else None
+    speculator.input_buffers = SimpleNamespace(input_ids=torch.arange(num_reqs * num_query, dtype=torch.int64))
+
+    realized = torch.zeros(num_reqs, num_steps, top_k, dtype=torch.float32)
+    sampler = SimpleNamespace(
+        scores=realized,
+        sample=MagicMock(),
+        _cache_draft_logits=MagicMock(),
+    )
+    speculator.candidate_sampler = sampler
+    speculator._run_model = MagicMock(return_value=torch.zeros(num_reqs * num_steps, hidden_size, dtype=torch.bfloat16))
+    speculator._maybe_predict_acceptance = MagicMock()
+
+    cand_ids = torch.zeros(num_reqs * num_steps, top_k, dtype=torch.int64)
+    unary = torch.zeros(num_reqs * num_steps, top_k, dtype=torch.float32)
+    selector = MagicMock(return_value=torch.zeros(num_reqs, num_steps, top_k, top_k))
+    selector.score_and_walk = MagicMock(return_value=fused_ok)
+    speculator.model = SimpleNamespace(
+        compute_candidates=MagicMock(return_value=(cand_ids, unary)),
+        model=SimpleNamespace(candidate_selector=selector),
+    )
+    speculator._score_candidates = MagicMock(return_value=torch.zeros(num_reqs, num_steps, top_k, top_k))
+
+    speculator._generate_draft(num_reqs, num_reqs * num_query, None, None, None, CUDAGraphMode.NONE)
+
+    selector.score_and_walk.assert_called_once()
+    call_args = selector.score_and_walk.call_args.args
+    torch.testing.assert_close(call_args[3], torch.tensor([0, num_query]))
+    assert call_args[10] is realized
+    assert call_args[11] is probabilistic
+    if fused_ok:
+        speculator._score_candidates.assert_not_called()
+        sampler.sample.assert_not_called()
+        if probabilistic:
+            sampler._cache_draft_logits.assert_called_once()
+        else:
+            sampler._cache_draft_logits.assert_not_called()
+    else:
+        speculator._score_candidates.assert_called_once()
+        sampler.sample.assert_called_once()
+    speculator._maybe_predict_acceptance.assert_called_once()
+
+
 @pytest.mark.parametrize("num_reqs_padded", [2, 4])
 def test_dflash_metadata_spans_padded_queries(monkeypatch, num_reqs_padded):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)

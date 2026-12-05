@@ -131,6 +131,36 @@ at::Tensor dflash2_score_edges_meta(
         candidate_ids.options().dtype(at::kFloat));
 }
 
+void dflash2_score_and_walk_meta(
+    const at::Tensor &predecessor_table,
+    const at::Tensor &successor_table,
+    const at::Tensor &candidate_ids,
+    const at::Tensor &unary_logits,
+    const at::Tensor &hidden,
+    const at::Tensor &anchor_token_ids,
+    const at::Tensor &sample_pos,
+    const at::Tensor &req_state_idx,
+    const at::Tensor &temperature,
+    const at::Tensor &seeds,
+    at::Tensor &draft_tokens,
+    at::Tensor &realized_scores,
+    bool sample_probabilistic)
+{
+    (void)predecessor_table;
+    (void)successor_table;
+    (void)candidate_ids;
+    (void)unary_logits;
+    (void)hidden;
+    (void)anchor_token_ids;
+    (void)sample_pos;
+    (void)req_state_idx;
+    (void)temperature;
+    (void)seeds;
+    (void)draft_tokens;
+    (void)realized_scores;
+    (void)sample_probabilistic;
+}
+
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1852,6 +1882,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // DFlash2 CATLASS C++ kernels
     ops.impl("dflash2_grouped_conv", &vllm_ascend::meta::dflash2_grouped_conv_meta);
     ops.impl("dflash2_score_edges", &vllm_ascend::meta::dflash2_score_edges_meta);
+    ops.impl("dflash2_score_and_walk", &vllm_ascend::meta::dflash2_score_and_walk_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

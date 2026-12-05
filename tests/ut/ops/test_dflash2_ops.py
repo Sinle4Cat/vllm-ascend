@@ -166,3 +166,106 @@ def test_backend_dispatch_priority_auto_catlass_tilelang_reference(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_DFLASH2_OPS_BACKEND", "invalid_backend")
     with pytest.raises(ValueError, match="VLLM_ASCEND_DFLASH2_OPS_BACKEND"):
         dflash2._grouped_conv(x, delta, base, 8, 2, 16, 2)
+
+
+def test_score_and_walk_dispatch_and_fallback(monkeypatch):
+    """Verify CandidateSelector.score_and_walk dispatch rules and clean fallbacks."""
+
+    class FakeNpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+    def as_npu(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(FakeNpuTensor)
+
+    batch, steps, top_k, rank, hidden_size, vocab = 2, 4, 16, 32, 64, 128
+    selector = object.__new__(dflash2.CandidateSelector)
+    torch.nn.Module.__init__(selector)
+    selector.top_k = top_k
+    selector.predecessor_codebook = as_npu(torch.zeros(vocab, rank, dtype=torch.bfloat16))
+    selector.successor_codebook = as_npu(torch.zeros(vocab, rank, dtype=torch.bfloat16))
+    projected = as_npu(torch.zeros(batch * steps, rank, dtype=torch.bfloat16))
+    proj_mock = MagicMock(return_value=projected)
+    selector.hidden_projection = proj_mock
+
+    cand = as_npu(torch.zeros(batch, steps, top_k, dtype=torch.int64))
+    unary = as_npu(torch.zeros(batch, steps, top_k, dtype=torch.float32))
+    hidden_states = as_npu(torch.zeros(batch, steps, hidden_size, dtype=torch.bfloat16))
+    anchors = as_npu(torch.zeros(batch, dtype=torch.int64))
+    sample_pos = as_npu(torch.zeros(batch * steps, dtype=torch.int32))
+    req_state = as_npu(torch.zeros(batch * steps, dtype=torch.int32))
+    temp = as_npu(torch.zeros(batch, dtype=torch.float32))
+    seeds = as_npu(torch.zeros(batch, dtype=torch.int64))
+    draft_tokens = as_npu(torch.zeros(batch, steps, dtype=torch.int64))
+    realized_scores = as_npu(torch.zeros(batch, steps, top_k, dtype=torch.float32))
+
+    fused_mock = MagicMock()
+    monkeypatch.setattr(
+        dflash2,
+        "_get_catlass_dflash2_op",
+        lambda name: fused_mock if name == "dflash2_score_and_walk" else None,
+    )
+
+    for backend in ("auto", "catlass"):
+        fused_mock.reset_mock()
+        proj_mock.reset_mock()
+        monkeypatch.setenv("VLLM_ASCEND_DFLASH2_OPS_BACKEND", backend)
+        assert selector.score_and_walk(
+            cand, unary, hidden_states, anchors, sample_pos, req_state, temp, seeds, draft_tokens, realized_scores, True
+        )
+        proj_mock.assert_called_once()
+        assert proj_mock.call_args.args[0].shape == (batch * steps, hidden_size)
+        fused_mock.assert_called_once()
+        args = fused_mock.call_args.args
+        assert len(args) == 13
+        assert args[0] is selector.predecessor_codebook
+        assert args[1] is selector.successor_codebook
+        assert args[2] is cand
+        assert args[3] is unary
+        assert args[4].shape == (batch, steps, rank)
+        assert args[5] is anchors
+        assert args[10] is draft_tokens
+        assert args[11] is realized_scores
+        assert args[12] is True
+
+    for backend in ("reference", "tilelang", "tilelang_vector", "tilelang_cube"):
+        fused_mock.reset_mock()
+        monkeypatch.setenv("VLLM_ASCEND_DFLASH2_OPS_BACKEND", backend)
+        assert not selector.score_and_walk(
+            cand, unary, hidden_states, anchors, sample_pos, req_state, temp, seeds, draft_tokens, realized_scores, False
+        )
+        fused_mock.assert_not_called()
+
+    monkeypatch.setenv("VLLM_ASCEND_DFLASH2_OPS_BACKEND", "auto")
+    # CPU tensor -> fallback
+    assert not selector.score_and_walk(
+        torch.zeros(batch, steps, top_k, dtype=torch.int64),
+        unary,
+        hidden_states,
+        anchors,
+        sample_pos,
+        req_state,
+        temp,
+        seeds,
+        draft_tokens,
+        realized_scores,
+        False,
+    )
+    # Non-contiguous output -> fallback
+    non_contig_tokens = as_npu(torch.zeros(batch, steps * 2, dtype=torch.int64)[:, ::2])
+    assert not non_contig_tokens.is_contiguous()
+    assert not selector.score_and_walk(
+        cand, unary, hidden_states, anchors, sample_pos, req_state, temp, seeds, non_contig_tokens, realized_scores, False
+    )
+    # top_k > 256 -> fallback
+    selector.top_k = dflash2._MAX_FUSED_WALK_TOP_K + 1
+    assert not selector.score_and_walk(
+        cand, unary, hidden_states, anchors, sample_pos, req_state, temp, seeds, draft_tokens, realized_scores, False
+    )
+    selector.top_k = top_k
+    # Missing CATLASS op -> fallback
+    monkeypatch.setattr(dflash2, "_get_catlass_dflash2_op", lambda name: None)
+    assert not selector.score_and_walk(
+        cand, unary, hidden_states, anchors, sample_pos, req_state, temp, seeds, draft_tokens, realized_scores, False
+    )

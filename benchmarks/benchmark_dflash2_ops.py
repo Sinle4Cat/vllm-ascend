@@ -285,6 +285,86 @@ def main() -> None:
             row_vals.append(f"{measure_us(fn, args.iterations, args.graph):.2f}")
         print(",".join(row_vals))
 
+    fused_walk_op = _get_catlass_dflash2_op("dflash2_score_and_walk")
+    if fused_walk_op is not None and args.top_k <= 256:
+        walk_kernel = None
+        if HAS_TRITON:
+            try:
+                from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import _selector_walk_kernel_ascend
+
+                walk_kernel = _selector_walk_kernel_ascend
+            except Exception:
+                walk_kernel = None
+        walk_backends = []
+        if args.include_triton and HAS_TRITON and walk_kernel is not None:
+            walk_backends.append("triton+walk")
+        if _get_catlass_dflash2_op("dflash2_score_edges") is not None and walk_kernel is not None:
+            walk_backends.append("catlass+walk")
+        walk_backends.append("catlass_fused_walk")
+        print("\n=== DFlash2 score_and_walk (us) ===")
+        print("batch," + ",".join(walk_backends))
+        block_k = max(16, 1 << (args.top_k - 1).bit_length())
+        for batch in args.batches:
+            torch.npu.empty_cache()
+            pred = torch.randn(args.vocab, args.rank, device="npu", dtype=dtype) * 0.1
+            succ = torch.randn_like(pred) * 0.1
+            ids = torch.randint(args.vocab, (batch, args.steps, args.top_k), device="npu")
+            unary = torch.randn(batch, args.steps, args.top_k, device="npu", dtype=torch.float32) * 0.1
+            hidden = torch.randn(batch, args.steps, args.rank, device="npu", dtype=dtype) * 0.1
+            anchor = torch.randint(args.vocab, (batch * args.block_size,), device="npu")[:: args.block_size]
+            pos = torch.arange(1, batch * args.steps + 1, device="npu", dtype=torch.int32)
+            req_state = torch.arange(batch, device="npu", dtype=torch.int32).repeat_interleave(args.steps)
+            temp = torch.zeros(batch, device="npu", dtype=torch.float32)
+            seeds = torch.arange(batch, device="npu", dtype=torch.int64)
+            tokens = torch.empty((batch, args.steps), device="npu", dtype=torch.int64)
+            realized = torch.empty((batch, args.steps, args.top_k), device="npu", dtype=torch.float32)
+
+            def _run_walk(score_fn):
+                scores = score_fn()
+                walk_kernel[(batch,)](
+                    scores,
+                    ids,
+                    pos,
+                    req_state,
+                    temp,
+                    seeds,
+                    tokens,
+                    realized,
+                    num_steps=args.steps,
+                    top_k=args.top_k,
+                    BLOCK_K=block_k,
+                    SAMPLE_PROBABILISTIC=False,
+                    USE_FP64=False,
+                )
+                return tokens
+
+            row_vals = [str(batch)]
+            for backend in walk_backends:
+                if backend == "triton+walk":
+                    fn = partial(_run_walk, partial(_triton_score_edges, pred, succ, ids, unary, hidden, anchor))
+                elif backend == "catlass+walk":
+                    os.environ["VLLM_ASCEND_DFLASH2_OPS_BACKEND"] = "catlass"
+                    fn = partial(_run_walk, partial(_score_edges, pred, succ, ids, unary, hidden, anchor, args.top_k))
+                else:
+                    fn = partial(
+                        fused_walk_op,
+                        pred,
+                        succ,
+                        ids,
+                        unary,
+                        hidden,
+                        anchor,
+                        pos,
+                        req_state,
+                        temp,
+                        seeds,
+                        tokens,
+                        realized,
+                        False,
+                    )
+                row_vals.append(f"{measure_us(fn, args.iterations, args.graph):.2f}")
+            print(",".join(row_vals))
+
 
 if __name__ == "__main__":
     main()

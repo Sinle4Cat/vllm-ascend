@@ -1037,6 +1037,174 @@ at::Tensor dflash2_score_edges(
     cmd.Run();
     return output;
 }
+
+void dflash2_score_and_walk(
+    const at::Tensor &predecessor_table,
+    const at::Tensor &successor_table,
+    const at::Tensor &candidate_ids,
+    const at::Tensor &unary_logits,
+    const at::Tensor &hidden,
+    const at::Tensor &anchor_token_ids,
+    const at::Tensor &sample_pos,
+    const at::Tensor &req_state_idx,
+    const at::Tensor &temperature,
+    const at::Tensor &seeds,
+    at::Tensor &draft_tokens,
+    at::Tensor &realized_scores,
+    bool sample_probabilistic)
+{
+    const at::ScalarType codebook_type = predecessor_table.scalar_type();
+    TORCH_CHECK(
+        codebook_type == torch::kHalf || codebook_type == torch::kBFloat16,
+        "dflash2_score_and_walk supports fp16 and bf16 codebooks, got ",
+        codebook_type);
+    TORCH_CHECK(successor_table.scalar_type() == codebook_type && hidden.scalar_type() == codebook_type,
+                "predecessor_table, successor_table, and hidden must share dtype");
+    const at::ScalarType unary_type = unary_logits.scalar_type();
+    TORCH_CHECK(
+        unary_type == torch::kFloat || unary_type == torch::kHalf || unary_type == torch::kBFloat16,
+        "unary_logits must be fp32, fp16, or bf16");
+    TORCH_CHECK(
+        candidate_ids.scalar_type() == torch::kLong || candidate_ids.scalar_type() == torch::kInt,
+        "candidate_ids must be int64 or int32");
+    TORCH_CHECK(
+        anchor_token_ids.scalar_type() == torch::kLong || anchor_token_ids.scalar_type() == torch::kInt,
+        "anchor_token_ids must be int64 or int32");
+    TORCH_CHECK(
+        sample_pos.scalar_type() == torch::kLong || sample_pos.scalar_type() == torch::kInt,
+        "sample_pos must be int64 or int32");
+    TORCH_CHECK(
+        req_state_idx.scalar_type() == torch::kLong || req_state_idx.scalar_type() == torch::kInt,
+        "req_state_idx must be int64 or int32");
+    TORCH_CHECK(temperature.scalar_type() == torch::kFloat, "temperature must be fp32");
+    TORCH_CHECK(seeds.scalar_type() == torch::kLong, "seeds must be int64");
+    TORCH_CHECK(draft_tokens.scalar_type() == torch::kLong && draft_tokens.is_contiguous(),
+                "draft_tokens must be contiguous int64");
+    TORCH_CHECK(realized_scores.scalar_type() == torch::kFloat && realized_scores.is_contiguous(),
+                "realized_scores must be contiguous fp32");
+
+    const auto dev = predecessor_table.device();
+    TORCH_CHECK(dev.type() == c10::DeviceType::PrivateUse1 &&
+                    successor_table.device() == dev &&
+                    candidate_ids.device() == dev &&
+                    unary_logits.device() == dev &&
+                    hidden.device() == dev &&
+                    anchor_token_ids.device() == dev &&
+                    sample_pos.device() == dev &&
+                    req_state_idx.device() == dev &&
+                    temperature.device() == dev &&
+                    seeds.device() == dev &&
+                    draft_tokens.device() == dev &&
+                    realized_scores.device() == dev,
+                "dflash2_score_and_walk requires all inputs and outputs on the same NPU device");
+
+    TORCH_CHECK(predecessor_table.dim() == 2 && successor_table.dim() == 2,
+                "codebook tables must be 2D [vocab_size, rank]");
+    TORCH_CHECK(predecessor_table.sizes() == successor_table.sizes(),
+                "predecessor_table and successor_table shapes must match");
+    TORCH_CHECK(candidate_ids.dim() == 3 && unary_logits.dim() == 3 && hidden.dim() == 3,
+                "candidate_ids, unary_logits, and hidden must be 3D");
+    TORCH_CHECK(anchor_token_ids.dim() == 1, "anchor_token_ids must be 1D [batch]");
+
+    const int64_t vocab_size = predecessor_table.size(0);
+    const int64_t rank = predecessor_table.size(1);
+    const int64_t batch = candidate_ids.size(0);
+    const int64_t steps = candidate_ids.size(1);
+    const int64_t top_k = candidate_ids.size(2);
+    TORCH_CHECK(unary_logits.sizes() == candidate_ids.sizes(), "unary_logits shape mismatch");
+    TORCH_CHECK(hidden.size(0) == batch && hidden.size(1) == steps && hidden.size(2) == rank,
+                "hidden shape mismatch");
+    TORCH_CHECK(anchor_token_ids.size(0) == batch, "anchor_token_ids batch mismatch");
+    TORCH_CHECK(top_k <= 256, "dflash2_score_and_walk supports top_k <= 256, got ", top_k);
+
+    const int64_t total_steps = batch * steps;
+    TORCH_CHECK(sample_pos.numel() >= total_steps, "sample_pos has fewer elements than batch * steps");
+    TORCH_CHECK(req_state_idx.numel() >= total_steps, "req_state_idx has fewer elements than batch * steps");
+    TORCH_CHECK(draft_tokens.numel() >= total_steps, "draft_tokens has fewer elements than batch * steps");
+    TORCH_CHECK(realized_scores.dim() == 3 && realized_scores.size(0) >= batch &&
+                    realized_scores.size(1) == steps && realized_scores.size(2) == top_k,
+                "realized_scores must have shape [>=batch, steps, top_k]");
+
+    const c10_npu::NPUGuard guard(dev);
+    if (batch == 0 || steps == 0 || top_k == 0) {
+        return;
+    }
+    TORCH_CHECK(vocab_size > 0, "predecessor_table/successor_table vocab_size must be positive");
+
+    const at::Tensor pred_contig = predecessor_table.contiguous();
+    const at::Tensor succ_contig = successor_table.contiguous();
+    const at::Tensor cand_contig = candidate_ids.contiguous();
+    const at::Tensor unary_contig = unary_logits.contiguous();
+    const at::Tensor hidden_contig = hidden.contiguous();
+    const at::Tensor anchor_in =
+        (anchor_token_ids.stride(0) >= 0) ? anchor_token_ids : anchor_token_ids.contiguous();
+    const at::Tensor pos_contig = sample_pos.contiguous();
+    const at::Tensor req_state_contig = req_state_idx.contiguous();
+    const at::Tensor temp_contig = temperature.contiguous();
+    const at::Tensor seeds_contig = seeds.contiguous();
+
+    std::vector<c10::Storage> temp_storages;
+    if (!pred_contig.is_same(predecessor_table)) temp_storages.push_back(pred_contig.storage());
+    if (!succ_contig.is_same(successor_table)) temp_storages.push_back(succ_contig.storage());
+    if (!cand_contig.is_same(candidate_ids)) temp_storages.push_back(cand_contig.storage());
+    if (!unary_contig.is_same(unary_logits)) temp_storages.push_back(unary_contig.storage());
+    if (!hidden_contig.is_same(hidden)) temp_storages.push_back(hidden_contig.storage());
+    if (!anchor_in.is_same(anchor_token_ids)) temp_storages.push_back(anchor_in.storage());
+    if (!pos_contig.is_same(sample_pos)) temp_storages.push_back(pos_contig.storage());
+    if (!req_state_contig.is_same(req_state_idx)) temp_storages.push_back(req_state_contig.storage());
+    if (!temp_contig.is_same(temperature)) temp_storages.push_back(temp_contig.storage());
+    if (!seeds_contig.is_same(seeds)) temp_storages.push_back(seeds_contig.storage());
+
+    void *pred_ptr = pred_contig.data_ptr();
+    void *succ_ptr = succ_contig.data_ptr();
+    void *cand_ptr = cand_contig.data_ptr();
+    void *unary_ptr = unary_contig.data_ptr();
+    void *hidden_ptr = hidden_contig.data_ptr();
+    void *anchor_ptr = anchor_in.data_ptr();
+    void *pos_ptr = pos_contig.data_ptr();
+    void *req_state_ptr = req_state_contig.data_ptr();
+    void *temp_ptr = temp_contig.data_ptr();
+    void *seeds_ptr = seeds_contig.data_ptr();
+    void *draft_tokens_ptr = draft_tokens.data_ptr();
+    void *realized_scores_ptr = realized_scores.data_ptr();
+
+    const uint64_t anchor_stride = static_cast<uint64_t>(anchor_in.stride(0));
+    const uint64_t u_vocab_size = static_cast<uint64_t>(vocab_size);
+    const uint32_t u_batch = static_cast<uint32_t>(batch);
+    const uint32_t u_steps = static_cast<uint32_t>(steps);
+    const uint32_t u_top_k = static_cast<uint32_t>(top_k);
+    const uint32_t u_rank = static_cast<uint32_t>(rank);
+    const uint32_t unary_dtype_tag =
+        (unary_type == torch::kFloat) ? 0U : ((unary_type == torch::kHalf) ? 1U : 2U);
+    const uint32_t cand_is_int32 = (cand_contig.scalar_type() == torch::kInt) ? 1U : 0U;
+    const uint32_t anchor_is_int32 = (anchor_in.scalar_type() == torch::kInt) ? 1U : 0U;
+    const uint32_t pos_is_int32 = (pos_contig.scalar_type() == torch::kInt) ? 1U : 0U;
+    const uint32_t req_state_is_int32 = (req_state_contig.scalar_type() == torch::kInt) ? 1U : 0U;
+    const uint32_t u_prob = sample_probabilistic ? 1U : 0U;
+
+    const int device_id = static_cast<int>(dev.index());
+    const uint32_t aiv_num = get_aiv_core_num(device_id);
+    const auto npu_stream = c10_npu::getCurrentNPUStream();
+
+    at_npu::native::OpCommand cmd;
+    cmd.Name("dflash2_score_and_walk");
+    cmd.SetCustomHandler([codebook_type, npu_stream, aiv_num, pred_ptr, succ_ptr, cand_ptr,
+                          unary_ptr, hidden_ptr, anchor_ptr, pos_ptr, req_state_ptr, temp_ptr,
+                          seeds_ptr, draft_tokens_ptr, realized_scores_ptr, anchor_stride,
+                          u_vocab_size, u_batch, u_steps, u_top_k, u_rank, unary_dtype_tag,
+                          cand_is_int32, anchor_is_int32, pos_is_int32, req_state_is_int32, u_prob,
+                          temp_storages = std::move(temp_storages)]() -> int {
+        const aclrtStream stream = npu_stream.stream(false);
+        auto dtype = get_dtype_from_torch(codebook_type);
+        dflash2_score_and_walk_impl(
+            dtype, stream, aiv_num, pred_ptr, succ_ptr, cand_ptr, unary_ptr, hidden_ptr,
+            anchor_ptr, pos_ptr, req_state_ptr, temp_ptr, seeds_ptr, draft_tokens_ptr,
+            realized_scores_ptr, anchor_stride, u_vocab_size, u_batch, u_steps, u_top_k, u_rank,
+            unary_dtype_tag, cand_is_int32, anchor_is_int32, pos_is_int32, req_state_is_int32, u_prob);
+        return 0;
+    });
+    cmd.Run();
+}
 #endif
 
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
@@ -3376,6 +3544,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "dflash2_score_edges(Tensor predecessor_table, Tensor successor_table, Tensor candidate_ids,"
         "                    Tensor unary_logits, Tensor hidden, Tensor anchor_token_ids) -> Tensor");
     ops.impl("dflash2_score_edges", torch::kPrivateUse1, &vllm_ascend::dflash2_score_edges);
+
+    ops.def(
+        "dflash2_score_and_walk(Tensor predecessor_table, Tensor successor_table, Tensor candidate_ids,"
+        "                       Tensor unary_logits, Tensor hidden, Tensor anchor_token_ids,"
+        "                       Tensor sample_pos, Tensor req_state_idx, Tensor temperature, Tensor seeds,"
+        "                       Tensor(a!) draft_tokens, Tensor(b!) realized_scores,"
+        "                       bool sample_probabilistic) -> ()");
+    ops.impl("dflash2_score_and_walk", torch::kPrivateUse1, &vllm_ascend::dflash2_score_and_walk);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
