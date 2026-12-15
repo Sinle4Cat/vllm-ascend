@@ -1367,6 +1367,17 @@ def _setup_worker_and_scheduler(
         ):
             logger.info("openEuler Xlite enabled. See: https://atomgit.com/openeuler/GVirt/tree/master/xlite")
             parallel_config.worker_cls = "vllm_ascend.xlite.xlite_worker.XliteWorker"
+        elif (
+            os.environ.get("VLLM_ASCEND_ENABLE_INFER_OPS", os.environ.get("INFER_OPS_ENABLE", "0"))
+            .strip()
+            .lower()
+            in ("1", "true", "on")
+            and hardware_profile.supports(HardwareCapability.STANDARD_WORKER_PATCHES)
+        ):
+            logger.info(
+                "infer-ops acceleration enabled; using vllm_ascend.worker.infer_ops_qwen_worker.QwenFusedAscendWorker."
+            )
+            parallel_config.worker_cls = "vllm_ascend.worker.infer_ops_qwen_worker.QwenFusedAscendWorker"
         else:
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 

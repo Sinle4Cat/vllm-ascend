@@ -17,6 +17,7 @@
 
 from functools import lru_cache, wraps
 import os
+import sys
 
 import torch
 import torch_npu
@@ -68,13 +69,76 @@ def _get_fla_gdn_prefill_op():
     return chunk_gated_delta_rule_fwd
 
 
-@lru_cache(maxsize=1)
-def _get_xllm_mega_gdn_ops():
+def _load_infer_ops_mega_gdn():
     try:
-        import xllm_ops  # type: ignore[import-not-found]
+        from infer_ops._bootstrap import bootstrap_opp_env  # type: ignore[import-not-found]
+        from infer_ops.ops import gdn as infer_ops_gdn  # type: ignore[import-not-found]
     except ImportError:
         return None
-    return xllm_ops if xllm_ops.is_available() else None
+    try:
+        bootstrap_opp_env()
+        infer_ops_gdn.initialize()
+    except Exception:
+        return None
+    return infer_ops_gdn if infer_ops_gdn.is_available() else None
+
+
+@lru_cache(maxsize=1)
+def _get_xllm_mega_gdn_ops():
+    existing = sys.modules.get("xllm_ops")
+    backend_mode = os.environ.get("VLLM_ASCEND_GDN_BACKEND", "auto").strip().lower()
+    prefer_infer_ops = (
+        backend_mode == "infer_ops"
+        or os.environ.get("INFER_OPS_ENABLE_GDN_SHIM", "0").strip().lower() in ("1", "true", "on")
+        or os.environ.get("VLLM_ASCEND_ENABLE_INFER_OPS", os.environ.get("INFER_OPS_ENABLE", "0"))
+        .strip()
+        .lower()
+        in ("1", "true", "on")
+    )
+    if prefer_infer_ops:
+        if existing is not None and getattr(existing, "_is_infer_ops_shim", False):
+            is_avail = getattr(existing, "is_available", None)
+            if callable(is_avail) and is_avail():
+                return existing
+        ops = _load_infer_ops_mega_gdn()
+        if ops is not None:
+            return ops
+
+    if existing is not None:
+        is_avail = getattr(existing, "is_available", None)
+        if callable(is_avail) and is_avail():
+            return existing
+
+    try:
+        import xllm_ops  # type: ignore[import-not-found]
+
+        if xllm_ops.is_available():
+            return xllm_ops
+    except ImportError:
+        pass
+
+    if not prefer_infer_ops:
+        return _load_infer_ops_mega_gdn()
+    return None
+
+
+_MEGA_GDN_PREPARED_DEVICES: set[tuple[torch.device, int, int]] = set()
+
+
+def _prepare_mega_gdn_device(device: torch.device, conv_dim: int, nv: int) -> None:
+    if device.type in ("cpu", "meta"):
+        return
+    key = (device, conv_dim, nv)
+    if key in _MEGA_GDN_PREPARED_DEVICES:
+        return
+    ops = _get_xllm_mega_gdn_ops()
+    if ops is None:
+        return
+    try:
+        ops.prepare_device(device, conv_dim=conv_dim, nv=nv)
+    except TypeError:
+        ops.prepare_device(device)
+    _MEGA_GDN_PREPARED_DEVICES.add(key)
 
 
 def _layer_supports_mega_gdn(layer: nn.Module) -> bool:
@@ -556,19 +620,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     @classmethod
     def _supports_mega_gdn(cls) -> bool:
-        """Whether the xllm_ops Mega GDN backend is enabled and available."""
+        """Whether the infer_ops / xllm_ops Mega GDN backend is enabled and available."""
         mode = os.environ.get("VLLM_ASCEND_GDN_BACKEND", "auto").strip().lower()
         if mode in ("fla", "off", "0", "false"):
             return False
         if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
             return False
-        if get_pcp_group().world_size != 1:
-            return False
+        try:
+            if get_pcp_group().world_size != 1:
+                return False
+        except AssertionError:
+            pass
         ops = _get_xllm_mega_gdn_ops()
         if ops is None:
-            if mode in ("mega", "xllm", "1", "true", "on"):
+            if mode in ("mega", "xllm", "infer_ops", "1", "true", "on"):
                 raise RuntimeError(
-                    "VLLM_ASCEND_GDN_BACKEND=mega requested, but xllm_ops is unavailable."
+                    f"VLLM_ASCEND_GDN_BACKEND={mode} requested, but neither infer_ops nor xllm_ops is available."
                 )
             return False
         return True
@@ -769,8 +836,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
 
         if attn_metadata is None:
-            # V1 profile run
+            # V1 profile run: pre-allocate MegaGDN persistent workspaces here so
+            # determine_available_memory() accounts for them before sizing KV cache.
             if _layer_supports_mega_gdn(self):
+                _prepare_mega_gdn_device(
+                    core_attn_out.device,
+                    conv_dim=mixed_qkv.shape[-1],
+                    nv=core_attn_out.shape[1],
+                )
                 core_attn_out.zero_()
             return
 

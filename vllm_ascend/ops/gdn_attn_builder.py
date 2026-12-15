@@ -1070,9 +1070,18 @@ class AscendMegaGDNMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         if device.type != "cpu":
             try:
-                import xllm_ops
+                from vllm_ascend.ops.gdn import _get_xllm_mega_gdn_ops
 
-                xllm_ops.prepare_device(device)
+                ops = _get_xllm_mega_gdn_ops()
+                if ops is not None:
+                    shapes = getattr(kv_cache_spec, "shapes", None)
+                    if shapes and len(shapes) >= 2 and len(shapes[0]) >= 2 and len(shapes[1]) >= 1:
+                        try:
+                            ops.prepare_device(device, conv_dim=shapes[0][-1], nv=shapes[1][0])
+                        except TypeError:
+                            ops.prepare_device(device)
+                    else:
+                        ops.prepare_device(device)
             except Exception:
                 pass
 
