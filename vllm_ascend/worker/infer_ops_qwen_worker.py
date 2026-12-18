@@ -444,16 +444,7 @@ class _InferOpsFusedRuntime:
         )
 
         # Op 6: Fused GDN in_proj (W8A8 qkv + W8A8 z + BF16 ba) + MegaGdnMtpDecode (CV-MIX)
-        from vllm.forward_context import get_forward_context
-        from vllm_ascend.attention.utils import (
-            maybe_save_kv_layer_to_connector,
-            wait_for_kv_layer_from_connector,
-        )
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-            record_attention_compute_start,
-        )
-        from vllm_ascend.ops import gdn as vllm_gdn_mod
-        from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+        gdn_deps: tuple[Any, ...] | None = None
 
         def mega_gdn_full_decode_impl(
             x_int8: torch.Tensor,
@@ -462,6 +453,35 @@ class _InferOpsFusedRuntime:
             core_attn_out: torch.Tensor,
             layer_name: str,
         ) -> None:
+            nonlocal gdn_deps
+            if gdn_deps is None:
+                from vllm.forward_context import get_forward_context
+                from vllm_ascend.attention.utils import (
+                    maybe_save_kv_layer_to_connector,
+                    wait_for_kv_layer_from_connector,
+                )
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+                    record_attention_compute_start,
+                )
+                from vllm_ascend.ops import gdn as vllm_gdn_mod
+                from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+
+                gdn_deps = (
+                    get_forward_context,
+                    maybe_save_kv_layer_to_connector,
+                    wait_for_kv_layer_from_connector,
+                    record_attention_compute_start,
+                    vllm_gdn_mod,
+                    PreparedLinearInput,
+                )
+            (
+                get_forward_context,
+                maybe_save_kv_layer_to_connector,
+                wait_for_kv_layer_from_connector,
+                record_attention_compute_start,
+                vllm_gdn_mod,
+                PreparedLinearInput,
+            ) = gdn_deps
             fwd_ctx = get_forward_context()
             layer = fwd_ctx.no_compile_layers[layer_name]
             attn_metadata = fwd_ctx.attn_metadata
@@ -513,12 +533,29 @@ class _InferOpsFusedRuntime:
                     conv_state, ssm_state = kv_cache[0], kv_cache[1]
                     global_null = conv_state.stride(0) != conv_state.size(1) * conv_state.size(2)
                     base_conv = getattr(layer.conv1d, "base_layer", layer.conv1d)
-                    conv_w = base_conv._parameters.get("ascend_conv1d_weight")
+                    params = getattr(base_conv, "_parameters", None)
+                    conv_w = params.get("ascend_conv1d_weight") if isinstance(params, dict) else None
                     if conv_w is None:
                         conv_w = vllm_gdn_mod._get_packed_conv_weights(layer)
                     dt_bias_f32, norm_w, a_log_f32 = vllm_gdn_mod._prepare_mega_gdn_params(layer)
                     x_sc_1d = x_scale if x_scale.ndim == 1 else x_scale.reshape(-1)
-                    if rows == core_attn_out.size(0):
+                    if (
+                        rows > core_attn_out.size(0)
+                        or rows > x_int8.size(0)
+                        or rows > x_sc_1d.numel()
+                        or rows > x_bf16.size(0)
+                    ):
+                        raise ValueError(
+                            f"MegaGdnFullDecode rows={rows} exceeds input/output leading dim "
+                            f"(out={core_attn_out.size(0)}, x_i8={x_int8.size(0)}, "
+                            f"x_sc={x_sc_1d.numel()}, x_bf16={x_bf16.size(0)})"
+                        )
+                    if (
+                        rows == core_attn_out.size(0)
+                        and x_int8.size(0) == rows
+                        and x_sc_1d.numel() == rows
+                        and x_bf16.size(0) == rows
+                    ):
                         x_i8_in, x_sc_in, x_bf_in, out_in = x_int8, x_sc_1d, x_bf16, core_attn_out
                     else:
                         x_i8_in = x_int8[:rows]
@@ -703,7 +740,7 @@ def _install_class_forward_hooks() -> None:
                 core_attn_out,
                 self.prefix,
             )
-            core_attn_out = core_attn_out.reshape(num_tokens, -1)
+            core_attn_out = core_attn_out.flatten(1)
             out, _ = self.out_proj(core_attn_out)
             if output is not None:
                 output[:num_tokens] = out
@@ -771,7 +808,7 @@ def _install_class_forward_hooks() -> None:
             z = z.reshape(-1, z.shape[-1])
             core_attn_out = self.norm(core_attn_out, z)
             core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = core_attn_out.reshape(num_tokens, -1)
+        core_attn_out = core_attn_out.flatten(1)
         out, _ = self.out_proj(core_attn_out)
         if output is not None:
             output[:num_tokens] = out

@@ -211,8 +211,24 @@ def _forward_core_mega_gdn(
     has_spec = mega.spec_pages is not None
     nv_local = layer.num_v_heads // layer.tp_size
 
+    if (
+        rows > core_attn_out.size(0)
+        or rows > mixed_qkv.size(0)
+        or rows > b.size(0)
+        or rows > a.size(0)
+    ):
+        raise ValueError(
+            f"MegaGDN rows={rows} exceeds tensor leading dim "
+            f"(out={core_attn_out.size(0)}, qkv={mixed_qkv.size(0)}, b={b.size(0)}, a={a.size(0)})"
+        )
+
     # Fast path 1: Pure Speculative Decode (ACLGraph FULL_DECODE_ONLY hot path)
-    full_batch = rows == core_attn_out.size(0)
+    full_batch = (
+        rows == core_attn_out.size(0)
+        and mixed_qkv.size(0) == rows
+        and b.size(0) == rows
+        and a.size(0) == rows
+    )
     if has_spec and num_prefills == 0 and num_decodes == 0:
         if full_batch:
             qkv_in, z_in, b_in, a_in = mixed_qkv, core_attn_out, b, a

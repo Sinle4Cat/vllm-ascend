@@ -173,3 +173,52 @@ def test_install_xllm_ops_shim_clears_gdn_cache(monkeypatch):
     finally:
         sys.modules.pop("xllm_ops", None)
         gdn_mod._get_xllm_mega_gdn_ops.cache_clear()
+
+
+def test_forward_core_mega_gdn_handles_padded_sources_and_rejects_undersized(monkeypatch):
+    captured = {}
+
+    def fake_paged_decode(qkv, z, b, a, *args, **kwargs):
+        captured["shapes"] = (qkv.shape[0], z.shape[0], b.shape[0], a.shape[0])
+        return torch.ones_like(z)
+
+    fake_ops = SimpleNamespace(mega_gdn_paged_decode=fake_paged_decode)
+    monkeypatch.setattr(gdn_mod, "_get_xllm_mega_gdn_ops", lambda: fake_ops)
+    monkeypatch.setattr(gdn_mod, "_get_packed_conv_weights", lambda _layer: torch.zeros(4, 64, dtype=torch.bfloat16))
+    monkeypatch.setattr(
+        gdn_mod,
+        "_prepare_mega_gdn_params",
+        lambda _layer: (
+            torch.zeros(4, dtype=torch.float32),
+            torch.ones(128, dtype=torch.bfloat16),
+            torch.zeros(4, dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(gdn_mod, "maybe_save_kv_layer_to_connector", lambda *_a, **_kw: None)
+
+    layer = SimpleNamespace(
+        num_v_heads=4,
+        tp_size=1,
+        kv_cache=(torch.zeros(4, 6, 64, dtype=torch.bfloat16), torch.zeros(4, 4, 128, 128, dtype=torch.bfloat16)),
+    )
+    meta = SimpleNamespace(num_actual_tokens=8, num_prefills=0, num_decodes=0)
+    mega = SimpleNamespace(
+        spec_pages=torch.zeros(2, 4, dtype=torch.int32),
+        spec_query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        spec_num_accepted_tokens=torch.ones(2, dtype=torch.int32),
+    )
+
+    # Padded inputs (16 rows) with destination of exact active size (8 rows) must slice sources to 8!
+    mixed_qkv = torch.zeros(16, 64, dtype=torch.bfloat16)
+    b = torch.zeros(16, 4, dtype=torch.bfloat16)
+    a = torch.zeros(16, 4, dtype=torch.bfloat16)
+    core_attn_out = torch.zeros(8, 4, 128, dtype=torch.bfloat16)
+    gdn_mod._forward_core_mega_gdn(layer, mixed_qkv, b, a, core_attn_out, meta, mega)
+    assert captured["shapes"] == (8, 8, 8, 8)
+    assert torch.all(core_attn_out == 1)
+
+    # Undersized destination (rows > out.size(0)) must raise cleanly instead of silent truncation
+    meta_oob = SimpleNamespace(num_actual_tokens=12, num_prefills=0, num_decodes=0)
+    with pytest.raises(ValueError, match="exceeds tensor leading dim"):
+        gdn_mod._forward_core_mega_gdn(layer, mixed_qkv, b, a, core_attn_out, meta_oob, mega)
+
