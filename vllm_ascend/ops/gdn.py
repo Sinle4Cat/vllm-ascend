@@ -212,12 +212,17 @@ def _forward_core_mega_gdn(
     nv_local = layer.num_v_heads // layer.tp_size
 
     # Fast path 1: Pure Speculative Decode (ACLGraph FULL_DECODE_ONLY hot path)
+    full_batch = rows == core_attn_out.size(0)
     if has_spec and num_prefills == 0 and num_decodes == 0:
+        if full_batch:
+            qkv_in, z_in, b_in, a_in = mixed_qkv, core_attn_out, b, a
+        else:
+            qkv_in, z_in, b_in, a_in = mixed_qkv[:rows], core_attn_out[:rows], b[:rows], a[:rows]
         out_buf = ops.mega_gdn_paged_decode(
-            mixed_qkv[:rows],
-            core_attn_out[:rows],
-            b[:rows],
-            a[:rows],
+            qkv_in,
+            z_in,
+            b_in,
+            a_in,
             conv_w,
             conv_state,
             a_log_f32,
@@ -229,19 +234,25 @@ def _forward_core_mega_gdn(
             norm_w,
             global_null,
         )
-        core_attn_out[:rows].copy_(out_buf)
-        if rows < core_attn_out.size(0):
+        if full_batch:
+            core_attn_out.copy_(out_buf)
+        else:
+            core_attn_out[:rows].copy_(out_buf)
             core_attn_out[rows:].zero_()
         maybe_save_kv_layer_to_connector("", [])
         return
 
     # Fast path 2: Pure Prefill (1x8192 or multi-seq packed in 1 launch)
     if num_prefills > 0 and not has_spec and num_decodes == 0:
+        if full_batch:
+            qkv_in, z_in, b_in, a_in = mixed_qkv, core_attn_out, b, a
+        else:
+            qkv_in, z_in, b_in, a_in = mixed_qkv[:rows], core_attn_out[:rows], b[:rows], a[:rows]
         out_buf = ops.mega_gdn_paged_prefill(
-            mixed_qkv[:rows],
-            b[:rows],
-            a[:rows],
-            core_attn_out[:rows],
+            qkv_in,
+            b_in,
+            a_in,
+            z_in,
             conv_w,
             conv_state,
             a_log_f32,
@@ -254,19 +265,25 @@ def _forward_core_mega_gdn(
             mega.prefill_num_chunks * nv_local,
             global_null,
         )
-        core_attn_out[:rows].copy_(out_buf)
-        if rows < core_attn_out.size(0):
+        if full_batch:
+            core_attn_out.copy_(out_buf)
+        else:
+            core_attn_out[:rows].copy_(out_buf)
             core_attn_out[rows:].zero_()
         maybe_save_kv_layer_to_connector("", [])
         return
 
     # Fast path 3: Pure Non-Speculative Decode (Q=1)
     if num_decodes > 0 and num_prefills == 0 and not has_spec:
+        if full_batch:
+            qkv_in, z_in, b_in, a_in = mixed_qkv, core_attn_out, b, a
+        else:
+            qkv_in, z_in, b_in, a_in = mixed_qkv[:rows], core_attn_out[:rows], b[:rows], a[:rows]
         out_buf = ops.mega_gdn_paged_decode(
-            mixed_qkv[:rows],
-            core_attn_out[:rows],
-            b[:rows],
-            a[:rows],
+            qkv_in,
+            z_in,
+            b_in,
+            a_in,
             conv_w,
             conv_state,
             a_log_f32,
@@ -278,8 +295,10 @@ def _forward_core_mega_gdn(
             norm_w,
             global_null,
         )
-        core_attn_out[:rows].copy_(out_buf)
-        if rows < core_attn_out.size(0):
+        if full_batch:
+            core_attn_out.copy_(out_buf)
+        else:
+            core_attn_out[:rows].copy_(out_buf)
             core_attn_out[rows:].zero_()
         maybe_save_kv_layer_to_connector("", [])
         return
