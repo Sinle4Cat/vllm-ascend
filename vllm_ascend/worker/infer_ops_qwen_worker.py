@@ -69,6 +69,15 @@ def _require_infer_ops() -> dict[str, Any]:
             "Install the infer-ops wheel from https://github.com/NAIE-lab/infer-ops."
         ) from exc
 
+    try:
+        from infer_ops.ops import fusion as fusion_ops  # type: ignore[import-not-found]
+    except ImportError:
+        fusion_ops = None
+    try:
+        from infer_ops.ops import quant as quant_ops  # type: ignore[import-not-found]
+    except ImportError:
+        quant_ops = None
+
     _INFER_OPS_MODULES = {
         "bootstrap_opp_env": bootstrap_opp_env,
         "get_opapi_lib_path": get_opapi_lib_path,
@@ -76,7 +85,9 @@ def _require_infer_ops() -> dict[str, Any]:
         "attention": attention_ops,
         "comm_norm": comm_norm_ops,
         "dspark": dspark_ops,
+        "fusion": fusion_ops,
         "gdn": gdn_ops,
+        "quant": quant_ops,
     }
     return _INFER_OPS_MODULES
 
@@ -92,6 +103,7 @@ def install_xllm_ops_shim(force: bool = True) -> types.ModuleType:
     mod._is_infer_ops_shim = True
     for attr in (
         "CALLS",
+        "FULL_DECODE_ZEROES_PADDING",
         "MODE",
         "get_neg_one_i32",
         "get_stats",
@@ -122,6 +134,62 @@ def _is_w8a8_dynamic_linear(mod) -> bool:
     return "W8A8Dynamic" in type(inner).__name__
 
 
+def _get_p2p_ar_config(fused_mod) -> tuple[int, int]:
+    """Return ``(max_p2p_tokens, ar_ring_bytes_per_peer)`` matching the loaded kernel."""
+    cfg_fn = getattr(fused_mod, "get_p2p_ar_config", None)
+    if callable(cfg_fn):
+        cfg = cfg_fn()
+        kernel_max_t = int(cfg.get("max_tokens", 160))
+        ring_bytes = int(cfg.get("ring_bytes_per_peer", 3956736))
+    else:
+        kernel_max_t = int(getattr(fused_mod, "P2P_AR_MAX_TOKENS", 160))
+        ring_bytes = int(getattr(fused_mod, "P2P_AR_RING_BYTES_PER_PEER", 3956736))
+
+    env_max_t = os.environ.get("INFER_OPS_MAX_P2P_TOKENS")
+    if env_max_t is not None and env_max_t.strip():
+        max_t = min(max(1, int(env_max_t.strip())), kernel_max_t)
+    else:
+        max_t = kernel_max_t
+    return max_t, ring_bytes
+
+
+def _compute_shmem_heap_bytes(tp_size: int, ar_ring_bytes_per_peer: int, enable_ag: bool) -> int:
+    """Compute a tight 32 MiB-aligned symmetric heap covering AR, Markov, and optional AG rings."""
+    peers = max(1, tp_size - 1)
+    if ar_ring_bytes_per_peer <= 3956736:
+        return (96 if enable_ag else 32) * 1024 * 1024
+    ag_bytes = 16785408 if enable_ag else 0
+    needed = peers * (ar_ring_bytes_per_peer + 4096 + ag_bytes) + 16 * 1024 * 1024
+    gran = 32 * 1024 * 1024
+    return ((needed + gran - 1) // gran) * gran
+
+
+def _get_dspark_max_batch(dspark_mod) -> int:
+    """Return max batch supported by a single ``dspark_markov_decode`` launch."""
+    fn = getattr(dspark_mod, "get_max_markov_batch", None)
+    if callable(fn):
+        kernel_max_b = int(fn())
+    else:
+        kernel_max_b = int(getattr(dspark_mod, "MAX_MARKOV_BATCH", 32))
+    env_max_b = os.environ.get("INFER_OPS_DSPARK_MAX_BATCH")
+    if env_max_b is not None and env_max_b.strip():
+        return max(1, min(64, int(env_max_b.strip())))
+    return max(1, min(64, kernel_max_b))
+
+
+def _has_fused_ext_attr(fused_mod, attr: str, provider_key: str | None = None) -> bool:
+    ext = getattr(fused_mod, "_EXT", None)
+    if ext is None or not hasattr(ext, attr):
+        return False
+    if provider_key is not None:
+        pinfo_fn = getattr(fused_mod, "provider_info", None)
+        if callable(pinfo_fn):
+            pinfo = pinfo_fn()
+            if isinstance(pinfo, dict) and provider_key in pinfo:
+                return bool(pinfo[provider_key])
+    return True
+
+
 class _InferOpsFusedRuntime:
     """Per-rank singleton managing ACLSHMEM symmetric rings, custom ops, and route counters."""
 
@@ -138,6 +206,14 @@ class _InferOpsFusedRuntime:
         self.markov_gen: torch.Tensor | None = None
         self.enable_ag = False
         self.max_p2p_tokens = 160
+        self.ar_ring_bytes_per_peer = 3956736
+        self.ag_ring_bytes_per_peer = 16785408
+        self.max_p2p_ag_elems = 4194304
+        self.has_swiglu_dynamic_quant = False
+        self.has_gated_attn_dynamic_quant = False
+        self.has_w8a8_quant_matmul = False
+        self.has_dspark_ctx_kv_scatter = False
+        self.gdn_empty_out = False
         self.hits: Counter[str] = Counter()
         self.capture_hits: Counter[str] = Counter()
         self.ops_registered = False
@@ -151,6 +227,8 @@ class _InferOpsFusedRuntime:
         mods = _require_infer_ops()
         self._mods = mods
         fused = mods["comm_norm"]
+        fusion = mods.get("fusion")
+        quant = mods.get("quant")
 
         tp = get_tp_group()
         self.tp_rank = tp.rank_in_group
@@ -158,6 +236,40 @@ class _InferOpsFusedRuntime:
         self.enable_ag = enable_ag and (self.tp_size > 1)
 
         fused.initialize_fused(opapi_lib)
+        self.max_p2p_tokens, self.ar_ring_bytes_per_peer = _get_p2p_ar_config(fused)
+        self.ag_ring_bytes_per_peer = int(getattr(fused, "P2P_AG_RING_BYTES_PER_PEER", 16785408))
+        self.max_p2p_ag_elems = 67108864 if hasattr(fused, "P2P_AG_RING_BYTES_PER_PEER") else 4194304
+        self.has_swiglu_dynamic_quant = (
+            fusion is not None
+            and hasattr(fusion, "swiglu_dynamic_quant")
+            and _has_fused_ext_attr(fused, "swiglu_dynamic_quant", "swiglu_dynamic_quant")
+        )
+        self.has_gated_attn_dynamic_quant = (
+            fusion is not None
+            and hasattr(fusion, "gated_attn_dynamic_quant")
+            and _has_fused_ext_attr(fused, "gated_attn_dynamic_quant", "gated_attn_dynamic_quant")
+        )
+        self.has_w8a8_quant_matmul = (
+            quant is not None
+            and hasattr(quant, "w8a8_quant_matmul")
+            and hasattr(quant, "pack_w8a8_weight")
+            and _has_fused_ext_attr(fused, "w8a8_quant_matmul", "w8a8_quant_matmul")
+        )
+        dspark_mod = mods["dspark"]
+        self.has_dspark_ctx_kv_scatter = (
+            hasattr(dspark_mod, "dspark_context_kv_norm_rope_scatter")
+            and hasattr(dspark_mod, "pack_kv_cache_ptrs")
+            and _has_fused_ext_attr(
+                fused,
+                "dspark_context_kv_norm_rope_scatter",
+                "dspark_context_kv_norm_rope_scatter",
+            )
+        )
+        env_gdn_empty = os.environ.get("INFER_OPS_GDN_EMPTY_OUT")
+        if env_gdn_empty is not None and env_gdn_empty.strip():
+            self.gdn_empty_out = env_gdn_empty.strip() == "1"
+        else:
+            self.gdn_empty_out = bool(getattr(mods["gdn"], "FULL_DECODE_ZEROES_PADDING", False))
 
         if self.tp_size > 1 and fused.has_shmem():
             dev_idx = int(torch.npu.current_device())
@@ -167,21 +279,25 @@ class _InferOpsFusedRuntime:
             uid_box = [fused.get_shmem_unique_id() if self.tp_rank == 0 else b""]
             dist.broadcast_object_list(uid_box, src=0, group=tp.cpu_group)
 
-            # Tight symmetric heap for 32 GiB Ascend 910B4 cards:
-            # 32 MiB without AllGather (11.32 MiB ring), 96 MiB with AllGather (59.34 MiB ring).
-            heap_bytes = (96 if self.enable_ag else 32) * 1024 * 1024
+            heap_bytes = _compute_shmem_heap_bytes(
+                self.tp_size, self.ar_ring_bytes_per_peer, self.enable_ag
+            )
             fused.init_shmem(self.tp_rank, self.tp_size, heap_bytes, uid_box[0])
             atexit.register(fused.finalize_shmem)
 
-            # Shared ring for P2P AR+RMSNorm and P2P AR+RMSNorm+Quant: (tp_size-1) * 3,956,736 B
-            self.ar_ipc = fused.alloc_shmem_uint8((self.tp_size - 1) * 3956736, dev_idx)
+            # Shared ring for P2P AR+RMSNorm and P2P AR+RMSNorm+Quant
+            self.ar_ipc = fused.alloc_shmem_uint8(
+                (self.tp_size - 1) * self.ar_ring_bytes_per_peer, dev_idx
+            )
             self.ar_gen = torch.zeros((48 * 8,), dtype=torch.int64, device=device)
             # Dedicated tiny ring for DSpark TP-sharded Markov top-1 P2P exchange: (tp_size-1) * 4096 B
             self.markov_ipc = fused.alloc_shmem_uint8((self.tp_size - 1) * 4096, dev_idx)
             self.markov_gen = torch.zeros((8,), dtype=torch.int64, device=device)
 
             if self.enable_ag:
-                self.ag_ipc = fused.alloc_shmem_uint8((self.tp_size - 1) * 16785408, dev_idx)
+                self.ag_ipc = fused.alloc_shmem_uint8(
+                    (self.tp_size - 1) * self.ag_ring_bytes_per_peer, dev_idx
+                )
                 self.ag_gen = torch.zeros((128 * 8,), dtype=torch.int64, device=device)
 
             fused.shmem_barrier_all()
@@ -205,7 +321,9 @@ class _InferOpsFusedRuntime:
         rt = self
         fused = self._mods["comm_norm"]
         dspark = self._mods["dspark"]
+        fusion = self._mods.get("fusion")
         gdn = self._mods["gdn"]
+        quant = self._mods.get("quant")
         split_qkv_rmsnorm_rope = self._mods["attention"].split_qkv_rmsnorm_rope
 
         # Op 1: P2P AllReduce + Add + RMSNorm (BF16 output; gamma_offset=1.0 target / 0.0 DSpark)
@@ -383,7 +501,7 @@ class _InferOpsFusedRuntime:
                 rt.enable_ag
                 and rt.ag_ipc is not None
                 and 1 <= num_tokens
-                and num_tokens * cols <= 4194304
+                and num_tokens * cols <= rt.max_p2p_ag_elems
                 and (cols % 16) == 0
             ):
                 rt._record("p2p_allgather_dim1")
@@ -635,6 +753,169 @@ class _InferOpsFusedRuntime:
             dispatch_key="PrivateUse1",
         )
 
+        # Op 7: Seam A - Fused SwiGLU + Per-Token DynamicQuant (MLP gate_up -> down_proj)
+        def swiglu_dynamic_quant_impl(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            last_dim = gate_up.shape[-1]
+            if (
+                rt.has_swiglu_dynamic_quant
+                and fusion is not None
+                and gate_up.dtype == torch.bfloat16
+                and gate_up.ndim >= 2
+                and gate_up.numel() > 0
+                and last_dim >= 128
+                and (last_dim % 128) == 0
+            ):
+                rt._record("swiglu_dynamic_quant")
+                if not gate_up.is_contiguous():
+                    gate_up = gate_up.contiguous()
+                return fusion.swiglu_dynamic_quant(gate_up)
+            rt._record("fallback_swiglu_dynamic_quant")
+            act = torch_npu.npu_swiglu(gate_up, dim=-1)
+            return torch_npu.npu_dynamic_quant(act, dst_type=torch.int8)
+
+        def swiglu_dynamic_quant_fake(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            out_shape = tuple(gate_up.shape[:-1]) + (gate_up.shape[-1] // 2,)
+            num_tokens = gate_up.numel() // gate_up.shape[-1]
+            return (
+                torch.empty(out_shape, dtype=torch.int8, device=gate_up.device),
+                torch.empty((num_tokens,), dtype=torch.float32, device=gate_up.device),
+            )
+
+        direct_register_custom_op(
+            op_name="infer_ops_swiglu_dynamic_quant",
+            op_func=swiglu_dynamic_quant_impl,
+            fake_impl=swiglu_dynamic_quant_fake,
+            mutates_args=[],
+            dispatch_key="PrivateUse1",
+        )
+
+        # Op 8: Seam B - Fused Gated Attention (attn_out * sigmoid(gate)) + Per-Token DynamicQuant
+        def gated_attn_dynamic_quant_impl(
+            attn_out: torch.Tensor,
+            gate: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            last_dim = attn_out.shape[-1]
+            if (
+                rt.has_gated_attn_dynamic_quant
+                and fusion is not None
+                and attn_out.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and attn_out.ndim >= 2
+                and attn_out.numel() > 0
+                and attn_out.numel() == gate.numel()
+                and gate.shape[-1] == last_dim
+                and last_dim >= 64
+                and (last_dim % 64) == 0
+            ):
+                rt._record("gated_attn_dynamic_quant")
+                if not attn_out.is_contiguous():
+                    attn_out = attn_out.contiguous()
+                if not gate.is_contiguous():
+                    gate = gate.contiguous()
+                return fusion.gated_attn_dynamic_quant(attn_out, gate)
+            rt._record("fallback_gated_attn_dynamic_quant")
+            gated = attn_out * torch.sigmoid(gate)
+            return torch_npu.npu_dynamic_quant(gated, dst_type=torch.int8)
+
+        def gated_attn_dynamic_quant_fake(
+            attn_out: torch.Tensor,
+            gate: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            num_tokens = attn_out.numel() // attn_out.shape[-1]
+            return (
+                torch.empty_like(attn_out, dtype=torch.int8),
+                torch.empty((num_tokens,), dtype=torch.float32, device=attn_out.device),
+            )
+
+        direct_register_custom_op(
+            op_name="infer_ops_gated_attn_dynamic_quant",
+            op_func=gated_attn_dynamic_quant_impl,
+            fake_impl=gated_attn_dynamic_quant_fake,
+            mutates_args=[],
+            dispatch_key="PrivateUse1",
+        )
+
+        # Op 9a: Seam E - Packed W8A8 QuantMatmul (all-M in-place mode, zero extra HBM)
+        def w8a8_quant_matmul_impl(
+            x_i8: torch.Tensor,
+            packed_weight: torch.Tensor,
+            weight_scale_bf16: torch.Tensor,
+            pertoken_scale: torch.Tensor,
+        ) -> torch.Tensor:
+            if x_i8.shape[0] == 0:
+                return torch.empty((0, weight_scale_bf16.shape[0]), dtype=torch.bfloat16, device=x_i8.device)
+            rt._record("w8a8_quant_matmul")
+            if not x_i8.is_contiguous():
+                x_i8 = x_i8.contiguous()
+            if not pertoken_scale.is_contiguous():
+                pertoken_scale = pertoken_scale.contiguous()
+            return quant.w8a8_quant_matmul(x_i8, packed_weight, weight_scale_bf16, pertoken_scale)
+
+        def w8a8_quant_matmul_fake(
+            x_i8: torch.Tensor,
+            packed_weight: torch.Tensor,
+            weight_scale_bf16: torch.Tensor,
+            pertoken_scale: torch.Tensor,
+        ) -> torch.Tensor:
+            return torch.empty((x_i8.shape[0], weight_scale_bf16.shape[0]), dtype=torch.bfloat16, device=x_i8.device)
+
+        direct_register_custom_op(
+            op_name="infer_ops_w8a8_quant_matmul",
+            op_func=w8a8_quant_matmul_impl,
+            fake_impl=w8a8_quant_matmul_fake,
+            mutates_args=[],
+            dispatch_key="PrivateUse1",
+        )
+
+        # Op 9b: Seam E - Packed W8A8 QuantMatmul (hybrid M <= max_m decode / NZ prefill fallback)
+        def w8a8_quant_matmul_hybrid_impl(
+            x_i8: torch.Tensor,
+            packed_weight: torch.Tensor,
+            weight_scale_bf16: torch.Tensor,
+            pertoken_scale: torch.Tensor,
+            w_nz: torch.Tensor,
+            w_scale_orig: torch.Tensor,
+            max_m: int,
+        ) -> torch.Tensor:
+            m = int(x_i8.shape[0])
+            if m == 0:
+                return torch.empty((0, weight_scale_bf16.shape[0]), dtype=torch.bfloat16, device=x_i8.device)
+            if 1 <= m <= max_m:
+                rt._record("w8a8_quant_matmul")
+                if not x_i8.is_contiguous():
+                    x_i8 = x_i8.contiguous()
+                if not pertoken_scale.is_contiguous():
+                    pertoken_scale = pertoken_scale.contiguous()
+                return quant.w8a8_quant_matmul(x_i8, packed_weight, weight_scale_bf16, pertoken_scale)
+            rt._record("fallback_w8a8_quant_matmul")
+            return torch_npu.npu_quant_matmul(
+                x_i8,
+                w_nz,
+                w_scale_orig,
+                pertoken_scale=pertoken_scale,
+                bias=None,
+                output_dtype=torch.bfloat16,
+            )
+
+        def w8a8_quant_matmul_hybrid_fake(
+            x_i8: torch.Tensor,
+            packed_weight: torch.Tensor,
+            weight_scale_bf16: torch.Tensor,
+            pertoken_scale: torch.Tensor,
+            w_nz: torch.Tensor,
+            w_scale_orig: torch.Tensor,
+            max_m: int,
+        ) -> torch.Tensor:
+            return torch.empty((x_i8.shape[0], weight_scale_bf16.shape[0]), dtype=torch.bfloat16, device=x_i8.device)
+
+        direct_register_custom_op(
+            op_name="infer_ops_w8a8_quant_matmul_hybrid",
+            op_func=w8a8_quant_matmul_hybrid_impl,
+            fake_impl=w8a8_quant_matmul_hybrid_fake,
+            mutates_args=[],
+            dispatch_key="PrivateUse1",
+        )
+
         self.ops_registered = True
 
     def snapshot(self) -> dict[str, Any]:
@@ -649,6 +930,15 @@ class _InferOpsFusedRuntime:
             "tp_size": self.tp_size,
             "shmem_ready": self.shmem_ready,
             "enable_ag": self.enable_ag,
+            "max_p2p_tokens": self.max_p2p_tokens,
+            "ar_ring_bytes_per_peer": self.ar_ring_bytes_per_peer,
+            "capabilities": {
+                "swiglu_dynamic_quant": self.has_swiglu_dynamic_quant,
+                "gated_attn_dynamic_quant": self.has_gated_attn_dynamic_quant,
+                "w8a8_quant_matmul": self.has_w8a8_quant_matmul,
+                "dspark_ctx_kv_scatter": self.has_dspark_ctx_kv_scatter,
+                "gdn_empty_out": self.gdn_empty_out,
+            },
             "opp_vendor_dir": str(mods["get_opp_vendor_dir"]()),
             "providers": {
                 "gdn": gdn.provider_info(),
@@ -675,15 +965,17 @@ def _install_class_forward_hooks() -> None:
 
     from einops import rearrange
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
     from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Attention, DFlashQwen3Model
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
     from vllm.sequence import IntermediateTensors
     from vllm_ascend.ops import gdn as vllm_gdn_mod
     from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
     from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
-    # 1. Full-Attention: replace Triton split_qkv_rmsnorm_mrope + gather + adds with Ascend C op
+    # 1. Full-Attention: replace Triton split_qkv_rmsnorm_mrope + optional Seam B gated_attn_dynamic_quant
     orig_attn_forward = Qwen3NextAttention.forward
 
     def fused_attn_forward(self, positions: torch.Tensor, hidden_states, output: torch.Tensor = None):
@@ -704,13 +996,78 @@ def _install_class_forward_hooks() -> None:
         )
         attn_output = self.attn(q, k, v)
         if getattr(self, "attn_output_gate", True):
-            attn_output = attn_output * torch.sigmoid(gate)
-        out, _ = self.o_proj(attn_output)
+            if getattr(self, "_infer_ops_fused_gated_attn_quant", False):
+                q_attn, sc_attn = torch.ops.vllm.infer_ops_gated_attn_dynamic_quant(attn_output, gate)
+                out, _ = self.o_proj(PreparedLinearInput(q_attn, sc_attn, attn_output.dtype))
+            else:
+                attn_output = attn_output * torch.sigmoid(gate)
+                out, _ = self.o_proj(attn_output)
+        else:
+            out, _ = self.o_proj(attn_output)
         if output is not None:
             output[:] = out
         return out
 
     Qwen3NextAttention.forward = fused_attn_forward
+
+    # 1b. Target MLP (Seam A): fuse SwiGLU + DynamicQuant before W8A8 down_proj
+    orig_mlp_forward = Qwen2MoeMLP.forward
+
+    def fused_mlp_forward(self, x):
+        if not getattr(self, "_infer_ops_fused_swiglu_quant", False):
+            return orig_mlp_forward(self, x)
+        gate_up, _ = self.gate_up_proj(x)
+        q_act, sc_act = torch.ops.vllm.infer_ops_swiglu_dynamic_quant(gate_up)
+        out, _ = self.down_proj(PreparedLinearInput(q_act, sc_act, gate_up.dtype))
+        return out
+
+    Qwen2MoeMLP.forward = fused_mlp_forward
+
+    # 1c. Target W8A8 Dynamic Linear (Seam E): route opted-in projections to packed xllm_w8a8_quant_matmul
+    orig_w8a8_apply = AscendW8A8DynamicLinearMethod.apply
+
+    def fused_w8a8_apply(self, layer, x, bias=None, tp_rank=0):
+        w_packed = getattr(layer, "_infer_ops_w8a8_packed_weight", None)
+        if w_packed is None or bias is not None or self.act_quant_type != torch.int8:
+            return orig_w8a8_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
+        if isinstance(x, PreparedLinearInput):
+            quantized_x = x.quantized
+            assert x.scale is not None
+            pertoken_scale = x.scale
+            output_dtype = x.output_dtype
+        else:
+            quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
+            output_dtype = x.dtype
+        if output_dtype != torch.bfloat16:
+            return orig_w8a8_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
+        need_unsqz = False
+        if pertoken_scale.dim() == 2:
+            need_unsqz = True
+            quantized_x = quantized_x.squeeze(dim=1)
+            pertoken_scale = pertoken_scale.squeeze(dim=1)
+        max_m = int(getattr(layer, "_infer_ops_w8a8_max_m", 0))
+        if max_m <= 0:
+            output = torch.ops.vllm.infer_ops_w8a8_quant_matmul(
+                quantized_x,
+                w_packed,
+                layer._infer_ops_w8a8_scale_bf16,
+                pertoken_scale,
+            )
+        else:
+            output = torch.ops.vllm.infer_ops_w8a8_quant_matmul_hybrid(
+                quantized_x,
+                w_packed,
+                layer._infer_ops_w8a8_scale_bf16,
+                pertoken_scale,
+                layer.weight,
+                layer.weight_scale,
+                max_m,
+            )
+        if need_unsqz:
+            output = output.unsqueeze(dim=1)
+        return output
+
+    AscendW8A8DynamicLinearMethod.apply = fused_w8a8_apply
 
     # 2. GDN Attention: route PreparedLinearInput to W8A8 projections and exact BF16 to unquantized projections
     orig_gdn_forward = AscendGatedDeltaNetAttention.forward
@@ -728,7 +1085,10 @@ def _install_class_forward_hooks() -> None:
         num_tokens = hidden_states.quantized.size(0)
         if getattr(self, "_infer_ops_full_decode_ready", False) and bf16_hidden_states is not None:
             nv_local = self.num_v_heads // self.tp_size
-            core_attn_out = torch.zeros(
+            # Use torch.empty (eliminating 48x ZerosLike/step) only when MegaGdnFullDecode
+            # guarantees zeroing skipped null-block padded rows during ACLGraph replay.
+            alloc_fn = torch.empty if _RT.gdn_empty_out else torch.zeros
+            core_attn_out = alloc_fn(
                 (num_tokens, nv_local, self.head_v_dim),
                 dtype=hidden_states.output_dtype,
                 device=hidden_states.quantized.device,
@@ -986,23 +1346,78 @@ def _install_class_forward_hooks() -> None:
     _CLASS_HOOKS_INSTALLED = True
 
 
+def _maybe_enable_w8a8_proj(quant_ops, proj, max_m: int) -> bool:
+    """Pack a single W8A8_DYNAMIC linear weight for ``xllm_w8a8_quant_matmul``."""
+    if quant_ops is None or proj is None or not _is_w8a8_dynamic_linear(proj):
+        return False
+    if getattr(proj, "bias", None) is not None:
+        return False
+    w_param = getattr(proj, "weight", None)
+    ws_param = getattr(proj, "weight_scale", None)
+    if w_param is None or ws_param is None:
+        return False
+    w_raw = w_param.data
+    if w_raw.ndim != 2 or w_raw.dtype != torch.int8 or ws_param.data.dtype != torch.bfloat16:
+        return False
+    k_dim, n_dim = int(w_raw.shape[0]), int(w_raw.shape[1])
+    try:
+        quant_ops._check_projection(n_dim, k_dim)
+    except ValueError:
+        return False
+    ws_bf16 = ws_param.data.flatten().to(torch.bfloat16).contiguous()
+    if ws_bf16.shape != (n_dim,):
+        return False
+    w_nd_kn = (
+        torch_npu.npu_format_cast(w_raw, 2)
+        if int(torch_npu.get_npu_format(w_raw)) not in (0, 2)
+        else w_raw
+    )
+    w_nd_nk = w_nd_kn.transpose(0, 1).contiguous()
+    w_packed = quant_ops.pack_w8a8_weight(w_nd_nk)
+    del w_nd_nk, w_nd_kn
+    proj._infer_ops_w8a8_packed_weight = w_packed
+    proj._infer_ops_w8a8_scale_bf16 = ws_bf16
+    proj._infer_ops_w8a8_max_m = int(max_m)
+    if max_m <= 0:
+        # In-place zero-extra-HBM replacement when all M route to xllm_w8a8_quant_matmul
+        proj.weight.data = torch.empty(0, dtype=torch.int8, device=w_raw.device)
+    return True
+
+
 def _enable_target_hooks(
     qwen_model,
     enable_ar: bool,
     enable_rope: bool,
     enable_gdn_inproj: bool = True,
+    enable_swiglu_quant: bool = True,
+    enable_gated_attn_quant: bool = True,
+    enable_w8a8_matmul: bool = False,
+    w8a8_max_m: int = 0,
+    w8a8_projs: tuple[str, ...] = ("gate_up_proj", "down_proj", "qkv_proj", "o_proj"),
 ) -> dict[str, Any]:
     from itertools import islice
     from vllm.distributed import get_pp_group
+    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
     from vllm_ascend.ops import gdn as vllm_gdn_mod
 
-    gdn_ops = _require_infer_ops()["gdn"]
+    mods = _require_infer_ops()
+    gdn_ops = mods["gdn"]
+    quant_ops = mods.get("quant")
 
-    info: dict[str, Any] = {"ar_norm_quant": None, "split_qkv_rope_layers": 0, "gdn_full_decode_layers": 0}
+    info: dict[str, Any] = {
+        "ar_norm_quant": None,
+        "split_qkv_rope_layers": 0,
+        "gdn_full_decode_layers": 0,
+        "swiglu_dynamic_quant_layers": 0,
+        "gated_attn_dynamic_quant_layers": 0,
+        "w8a8_quant_matmul_layers": 0,
+        "w8a8_quant_matmul_max_m": int(w8a8_max_m),
+    }
     layers = list(islice(qwen_model.layers, qwen_model.start_layer, qwen_model.end_layer))
 
     if enable_rope:
         rope_layers = 0
+        gated_attn_quant_layers = 0
         shared_cs_bf16: dict[tuple, torch.Tensor] = {}
         for layer in layers:
             if getattr(layer, "layer_type", None) == "full_attention":
@@ -1017,7 +1432,55 @@ def _enable_target_hooks(
                         attn.rotary_emb.cos_sin_cache = shared_cs_bf16[key]
                 attn._infer_ops_fused_rope = True
                 rope_layers += 1
+                if (
+                    enable_gated_attn_quant
+                    and _RT.has_gated_attn_dynamic_quant
+                    and getattr(attn, "attn_output_gate", True)
+                    and _is_w8a8_dynamic_linear(getattr(attn, "o_proj", None))
+                    and getattr(attn.o_proj, "input_is_parallel", True)
+                    and getattr(attn.o_proj, "custom_op", None) is None
+                ):
+                    attn._infer_ops_fused_gated_attn_quant = True
+                    gated_attn_quant_layers += 1
         info["split_qkv_rope_layers"] = rope_layers
+        info["gated_attn_dynamic_quant_layers"] = gated_attn_quant_layers
+
+    if enable_swiglu_quant and _RT.has_swiglu_dynamic_quant:
+        swiglu_layers = 0
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if (
+                isinstance(mlp, Qwen2MoeMLP)
+                and getattr(mlp, "expert_gate", None) is None
+                and _is_w8a8_dynamic_linear(getattr(mlp, "down_proj", None))
+                and getattr(mlp.down_proj, "input_is_parallel", True)
+                and getattr(mlp.down_proj, "custom_op", None) is None
+            ):
+                mlp._infer_ops_fused_swiglu_quant = True
+                swiglu_layers += 1
+        info["swiglu_dynamic_quant_layers"] = swiglu_layers
+
+    if enable_w8a8_matmul and _RT.has_w8a8_quant_matmul:
+        allowed = set(w8a8_projs)
+        w8a8_count = 0
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None:
+                for pname in ("gate_up_proj", "down_proj"):
+                    if pname in allowed and _maybe_enable_w8a8_proj(quant_ops, getattr(mlp, pname, None), w8a8_max_m):
+                        w8a8_count += 1
+            if getattr(layer, "layer_type", None) == "full_attention":
+                attn = layer.self_attn
+                for pname in ("qkv_proj", "o_proj"):
+                    if pname in allowed and _maybe_enable_w8a8_proj(quant_ops, getattr(attn, pname, None), w8a8_max_m):
+                        w8a8_count += 1
+            elif getattr(layer, "layer_type", None) == "linear_attention" and "out_proj" in allowed:
+                la = layer.linear_attn
+                if _maybe_enable_w8a8_proj(quant_ops, getattr(la, "out_proj", None), w8a8_max_m):
+                    w8a8_count += 1
+        if w8a8_count > 0 and w8a8_max_m <= 0:
+            torch.npu.empty_cache()
+        info["w8a8_quant_matmul_layers"] = w8a8_count
 
     if enable_ar:
         assert get_pp_group().world_size == 1, "PP=1 required for fused AR+Norm"
@@ -1263,8 +1726,13 @@ class _DsparkDraftGraphRunner:
     vLLM-Ascend's native ``UpdatableGraph`` + ``FIAParamProvider``.
     """
 
-    def __init__(self, buckets: tuple[int, ...] = (1, 2, 4, 8)) -> None:
-        self.buckets = tuple(sorted(set(b for b in buckets if 1 <= b <= 32)))
+    def __init__(
+        self,
+        buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64),
+        max_batch: int = 64,
+    ) -> None:
+        self.max_batch = max(1, int(max_batch))
+        self.buckets = tuple(sorted(set(b for b in buckets if 1 <= b <= self.max_batch)))
         self.max_bucket = self.buckets[-1] if self.buckets else 0
         self.entries: dict[tuple[int, int, int], _DsparkDraftGraphEntry] = {}
         self.graph_pool = None
@@ -1514,11 +1982,115 @@ class _DsparkDraftGraphRunner:
         return eager_out
 
 
+def _prepare_dspark_scatter_cfg(dspark_inner, dspark_mod):
+    """Validate and cache static ``(kv_cache_ptrs, max_slots, bnsd_block_size)`` for Seam D1."""
+    attn_layers = getattr(dspark_inner, "_attn_layers", None)
+    num_layers = int(getattr(dspark_inner, "_num_attn_layers", 0))
+    num_kv_heads = int(getattr(dspark_inner, "_num_kv_heads", 0))
+    if not attn_layers or len(attn_layers) != num_layers or not (1 <= num_layers <= 16):
+        return None
+    k_caches: list[torch.Tensor] = []
+    v_caches: list[torch.Tensor] = []
+    use_bnsd_ref: bool | None = None
+    shape_ref = None
+    for attn in attn_layers:
+        impl = getattr(attn, "impl", None)
+        kv_cache = getattr(attn, "kv_cache", None)
+        if impl is None or kv_cache is None or len(kv_cache) < 2:
+            return None
+        if getattr(impl, "kv_sharing_target_layer_name", None) is not None:
+            return None
+        if "ENCODER_ONLY" in str(getattr(impl, "attn_type", "")):
+            return None
+        k_c, v_c = kv_cache[0], kv_cache[1]
+        if (
+            k_c.dtype != torch.bfloat16
+            or v_c.dtype != torch.bfloat16
+            or k_c.ndim != 4
+            or v_c.shape != k_c.shape
+            or not k_c.is_contiguous()
+            or not v_c.is_contiguous()
+        ):
+            return None
+        if k_c.device.type == "npu":
+            if int(torch_npu.get_npu_format(k_c)) not in (0, 2) or int(torch_npu.get_npu_format(v_c)) not in (0, 2):
+                return None
+        use_bnsd = bool(getattr(impl, "use_bnsd_kv_cache", False))
+        if use_bnsd_ref is None:
+            use_bnsd_ref = use_bnsd
+            shape_ref = tuple(k_c.shape)
+        elif use_bnsd != use_bnsd_ref or tuple(k_c.shape) != shape_ref:
+            return None
+        if getattr(impl, "key_cache", None) is None:
+            impl.key_cache, impl.value_cache = k_c, v_c
+        k_caches.append(k_c)
+        v_caches.append(v_c)
+
+    assert shape_ref is not None and use_bnsd_ref is not None
+    if use_bnsd_ref:
+        if shape_ref[1] != num_kv_heads or shape_ref[3] != 128:
+            return None
+        bnsd_block_size = int(shape_ref[2])
+        max_slots = int(shape_ref[0] * bnsd_block_size)
+    else:
+        if shape_ref[2] != num_kv_heads or shape_ref[3] != 128:
+            return None
+        bnsd_block_size = 0
+        max_slots = int(shape_ref[0] * shape_ref[1])
+
+    key = (tuple(int(t.data_ptr()) for t in k_caches), tuple(int(t.data_ptr()) for t in v_caches))
+    cached = getattr(dspark_inner, "_infer_ops_dspark_scatter_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    kv_ptrs = dspark_mod.pack_kv_cache_ptrs(k_caches, v_caches, device=k_caches[0].device)
+    cfg = (kv_ptrs, max_slots, bnsd_block_size)
+    dspark_inner._infer_ops_dspark_scatter_cache = (key, cfg)
+    return cfg
+
+
+def _normalize_dspark_slot_mapping(context_slot_mapping, num_layers: int, num_tokens: int) -> torch.Tensor | None:
+    """Normalize shared ``[T]`` or per-layer ``[L, T]`` slot mappings for fused KV scatter."""
+    if context_slot_mapping is None:
+        return None
+    if isinstance(context_slot_mapping, (list, tuple)):
+        if len(context_slot_mapping) != num_layers or any(sm is None for sm in context_slot_mapping):
+            return None
+        first = context_slot_mapping[0]
+        if first.ndim != 1 or first.shape[0] < num_tokens or first.dtype not in (torch.int32, torch.int64):
+            return None
+        if all(
+            sm.data_ptr() == first.data_ptr() and sm.shape == first.shape and sm.dtype == first.dtype
+            for sm in context_slot_mapping[1:]
+        ):
+            sm_out = first[:num_tokens]
+        else:
+            if any(sm.ndim != 1 or sm.shape[0] < num_tokens or sm.dtype != first.dtype for sm in context_slot_mapping):
+                return None
+            sm_out = torch.stack([sm[:num_tokens] for sm in context_slot_mapping], dim=0)
+        return sm_out.contiguous() if not sm_out.is_contiguous() else sm_out
+    if not isinstance(context_slot_mapping, torch.Tensor):
+        return None
+    if context_slot_mapping.dtype not in (torch.int32, torch.int64):
+        return None
+    if context_slot_mapping.ndim == 1 and context_slot_mapping.shape[0] >= num_tokens:
+        sm_out = context_slot_mapping[:num_tokens]
+        return sm_out.contiguous() if not sm_out.is_contiguous() else sm_out
+    if (
+        context_slot_mapping.ndim == 2
+        and context_slot_mapping.shape[0] == num_layers
+        and context_slot_mapping.shape[1] >= num_tokens
+    ):
+        sm_out = context_slot_mapping[:, :num_tokens]
+        return sm_out.contiguous() if not sm_out.is_contiguous() else sm_out
+    return None
+
+
 def _enable_dspark_hooks(
     drafter,
     enable_ar: bool = True,
     enable_dspark_ops: bool = True,
     enable_dspark_aclgraph: bool = True,
+    enable_dspark_kv_scatter: bool = True,
 ) -> dict[str, Any] | None:
     import torch.nn.functional as F
 
@@ -1536,6 +2108,7 @@ def _enable_dspark_hooks(
         "dspark_layers": len(layers),
         "dspark_ar_norm_sites": 0,
         "dspark_ctx_kv": False,
+        "dspark_ctx_kv_scatter": False,
         "dspark_split_qkv_rope_layers": 0,
         "dspark_markov_decode": False,
         "dspark_aclgraph": False,
@@ -1590,7 +2163,9 @@ def _enable_dspark_hooks(
         dspark_inner._infer_ops_rope_cs_bf16 = cs_bf16
         dspark_inner._infer_ops_k_norm_weights = k_norm_stacked
 
-        # 1a. Fused Context KV Norm + RoPE (replaces permute + 5x k_norm + repeat + clone + 2x wasted RoPE)
+        # 1a. Fused Context KV Norm + RoPE (+ Seam D1 direct 5-layer paged KV scatter when available)
+        use_fused_kv_scatter = bool(enable_dspark_kv_scatter and _RT.has_dspark_ctx_kv_scatter)
+
         def fused_precompute_and_store_context_kv(
             self,
             context_states: torch.Tensor,
@@ -1601,6 +2176,43 @@ def _enable_dspark_hooks(
                 self._build_fused_kv_buffers()
             normed_context_states = self.hidden_norm(context_states)
             all_kv_flat = F.linear(normed_context_states, self._fused_kv_weight, self._fused_kv_bias)
+            if (
+                use_fused_kv_scatter
+                and context_slot_mapping is not None
+                and all_kv_flat.ndim == 2
+                and all_kv_flat.dtype == torch.bfloat16
+                and context_positions.ndim == 1
+                and context_positions.shape[0] == all_kv_flat.shape[0]
+                and context_positions.dtype in (torch.int32, torch.int64)
+            ):
+                scatter_cfg = _prepare_dspark_scatter_cfg(self, dspark_ops)
+                sm_norm = (
+                    _normalize_dspark_slot_mapping(
+                        context_slot_mapping,
+                        int(self._num_attn_layers),
+                        int(all_kv_flat.shape[0]),
+                    )
+                    if scatter_cfg is not None
+                    else None
+                )
+                if scatter_cfg is not None and sm_norm is not None:
+                    kv_ptrs, max_slots, bnsd_block_size = scatter_cfg
+                    _RT._record("dspark_context_kv_norm_rope_scatter")
+                    dspark_ops.dspark_context_kv_norm_rope_scatter(
+                        all_kv_flat if all_kv_flat.is_contiguous() else all_kv_flat.contiguous(),
+                        self._infer_ops_k_norm_weights,
+                        self._infer_ops_rope_cs_bf16,
+                        context_positions if context_positions.is_contiguous() else context_positions.contiguous(),
+                        sm_norm,
+                        kv_ptrs,
+                        eps=float(self._rms_norm_eps),
+                        num_layers=int(self._num_attn_layers),
+                        num_kv_heads=int(self._num_kv_heads),
+                        max_slots=max_slots,
+                        bnsd_block_size=bnsd_block_size,
+                    )
+                    return
+
             _RT._record("dspark_context_kv_norm_rope")
             all_k_final, all_v = dspark_ops.dspark_context_kv_norm_rope(
                 all_kv_flat,
@@ -1625,6 +2237,7 @@ def _enable_dspark_hooks(
             fused_precompute_and_store_context_kv, dspark_inner
         )
         res["dspark_ctx_kv"] = True
+        res["dspark_ctx_kv_scatter"] = use_fused_kv_scatter
 
         # 1b. Fused DSpark Attention SplitQKV + QK-RMSNorm + Full-128 NeoX RoPE (all 5 layers)
         for layer in layers:
@@ -1670,9 +2283,14 @@ def _enable_dspark_hooks(
             from vllm_ascend.spec_decode.llm_base_proposer import _split_draft_outputs
             from vllm_ascend.utils import lmhead_tp_enable
 
-            raw_buckets = os.environ.get("INFER_OPS_DSPARK_ACLGRAPH_BUCKETS", "1,2,4,8")
+            markov_max_batch = _get_dspark_max_batch(dspark_ops)
+            raw_buckets = os.environ.get("INFER_OPS_DSPARK_ACLGRAPH_BUCKETS", "1,2,4,8,16,32,64")
             parsed_buckets = tuple(int(x.strip()) for x in raw_buckets.split(",") if x.strip())
-            graph_runner = _DsparkDraftGraphRunner(parsed_buckets) if enable_dspark_aclgraph else None
+            graph_runner = (
+                _DsparkDraftGraphRunner(parsed_buckets, max_batch=markov_max_batch)
+                if enable_dspark_aclgraph
+                else None
+            )
 
             orig_run_merged_draft = drafter._run_merged_draft
 
@@ -1793,7 +2411,7 @@ def _enable_dspark_hooks(
                 local_logits_3d = local_logits.view(num_blk, k_steps, vocab_local)
 
                 _RT._record("dspark_markov_decode_p2p" if use_p2p else "dspark_markov_decode_local")
-                if num_blk <= 32:
+                if num_blk <= markov_max_batch:
                     out_tokens = dspark_ops.dspark_markov_decode(
                         local_logits_3d,
                         seed_ids,
@@ -1808,8 +2426,8 @@ def _enable_dspark_hooks(
                     )
                 else:
                     chunks = []
-                    for s0 in range(0, num_blk, 32):
-                        s1 = min(s0 + 32, num_blk)
+                    for s0 in range(0, num_blk, markov_max_batch):
+                        s1 = min(s0 + markov_max_batch, num_blk)
                         chunks.append(
                             dspark_ops.dspark_markov_decode(
                                 local_logits_3d[s0:s1].contiguous(),
@@ -1849,6 +2467,7 @@ def _enable_dspark_hooks(
             res["dspark_markov_decode"] = True
             res["dspark_markov_mode"] = "p2p_sharded" if use_p2p else "local"
             res["dspark_markov_vocab_local"] = vocab_local
+            res["dspark_markov_max_batch"] = markov_max_batch
             res["dspark_aclgraph"] = graph_runner is not None
             res["dspark_aclgraph_buckets"] = list(graph_runner.buckets) if graph_runner is not None else []
 
@@ -1868,11 +2487,19 @@ class QwenFusedAscendWorker(NPUWorker):
       INFER_OPS_FUSE_GDN_INPROJ=1        (default 1: fuse W8A8 in_proj_qkv/z + BF16 in_proj_ba into MegaGdnFullDecode)
       INFER_OPS_FUSE_NON_GDN=1           (default 1: enable non-GDN fused AR/Norm/Quant/RoPE)
       INFER_OPS_FUSE_AR_NORM_QUANT=1     (default 1: enable P2P AR+RMSNorm+Quant)
+      INFER_OPS_MAX_P2P_TOKENS           (optional cap <= kernel P2P_AR_MAX_TOKENS)
       INFER_OPS_FUSE_SPLIT_QKV_ROPE=1    (default 1: enable SplitQKV+RMSNorm+RoPE)
+      INFER_OPS_FUSE_SWIGLU_QUANT=1      (default 1: fuse MLP SwiGLU + DynamicQuant when available)
+      INFER_OPS_FUSE_GATED_ATTN_QUANT=1  (default 1: fuse Full-Attn sigmoid(gate)*out + DynamicQuant when available)
+      INFER_OPS_FUSE_W8A8_MATMUL=1       (default 1: packed xllm_w8a8_quant_matmul on target W8A8 projections)
+      INFER_OPS_W8A8_MAX_M=0             (default 0: all M in-place; >0 keeps NZ fallback for M > max_m)
+      INFER_OPS_W8A8_PROJS               (default "gate_up_proj,down_proj,qkv_proj,o_proj")
       INFER_OPS_FUSE_DSPARK_AR=1         (default 1: enable DSpark 10x P2P AR+RMSNorm)
-      INFER_OPS_FUSE_DSPARK_OPS=1        (default 1: enable 3 DSpark Ascend C fused ops)
+      INFER_OPS_FUSE_DSPARK_OPS=1        (default 1: enable DSpark Ascend C fused ops)
+      INFER_OPS_FUSE_DSPARK_KV_SCATTER=1 (default 1: fuse 5-layer context KV scatter into dspark_context_kv_norm_rope_scatter)
       INFER_OPS_DSPARK_ACLGRAPH=1        (default 1: enable DSpark Phase-2 UpdatableGraph ACLGraph)
-      INFER_OPS_DSPARK_ACLGRAPH_BUCKETS  (default "1,2,4,8": padded batch buckets for DSpark graph)
+      INFER_OPS_DSPARK_ACLGRAPH_BUCKETS  (default "1,2,4,8,16,32,64": padded batch buckets for DSpark graph)
+      INFER_OPS_DSPARK_MAX_BATCH         (optional cap <= 64 for dspark_markov_decode)
       INFER_OPS_ENABLE_P2P_ALLGATHER=0   (default 0: optional P2P AllGather dim1)
     """
 
@@ -1899,8 +2526,19 @@ class QwenFusedAscendWorker(NPUWorker):
         enable_ar = os.environ.get("INFER_OPS_FUSE_AR_NORM_QUANT", "1") == "1"
         enable_rope = os.environ.get("INFER_OPS_FUSE_SPLIT_QKV_ROPE", "1") == "1"
         enable_gdn_inproj = os.environ.get("INFER_OPS_FUSE_GDN_INPROJ", "1") == "1"
+        enable_swiglu_quant = os.environ.get("INFER_OPS_FUSE_SWIGLU_QUANT", "1") == "1"
+        enable_gated_attn_quant = os.environ.get("INFER_OPS_FUSE_GATED_ATTN_QUANT", "1") == "1"
+        enable_w8a8_matmul = os.environ.get("INFER_OPS_FUSE_W8A8_MATMUL", "1") == "1"
+        w8a8_max_m = int(os.environ.get("INFER_OPS_W8A8_MAX_M", "0"))
+        raw_w8a8_projs = os.environ.get("INFER_OPS_W8A8_PROJS", "gate_up_proj,down_proj,qkv_proj,o_proj")
+        w8a8_projs = tuple(p.strip() for p in raw_w8a8_projs.split(",") if p.strip())
         enable_dspark_ar = os.environ.get("INFER_OPS_FUSE_DSPARK_AR", "1") == "1"
         enable_dspark_ops = os.environ.get("INFER_OPS_FUSE_DSPARK_OPS", "1") == "1"
+        raw_dspark_scatter = os.environ.get(
+            "INFER_OPS_FUSE_DSPARK_CTX_SCATTER",
+            os.environ.get("INFER_OPS_FUSE_DSPARK_KV_SCATTER", "1"),
+        )
+        enable_dspark_kv_scatter = raw_dspark_scatter == "1"
         enable_dspark_aclgraph = os.environ.get("INFER_OPS_DSPARK_ACLGRAPH", "1") == "1"
         enable_ag = os.environ.get("INFER_OPS_ENABLE_P2P_ALLGATHER", "0") == "1"
 
@@ -1918,6 +2556,11 @@ class QwenFusedAscendWorker(NPUWorker):
             enable_ar=enable_ar,
             enable_rope=enable_rope,
             enable_gdn_inproj=enable_gdn_inproj,
+            enable_swiglu_quant=enable_swiglu_quant,
+            enable_gated_attn_quant=enable_gated_attn_quant,
+            enable_w8a8_matmul=enable_w8a8_matmul,
+            w8a8_max_m=w8a8_max_m,
+            w8a8_projs=w8a8_projs,
         )
         hooks["fuse_non_gdn"] = True
         hooks["gdn_shim"] = True
@@ -1929,6 +2572,7 @@ class QwenFusedAscendWorker(NPUWorker):
                 enable_ar=enable_dspark_ar,
                 enable_dspark_ops=enable_dspark_ops,
                 enable_dspark_aclgraph=enable_dspark_aclgraph,
+                enable_dspark_kv_scatter=enable_dspark_kv_scatter,
             )
 
         hooks["p2p_allgather"] = False
