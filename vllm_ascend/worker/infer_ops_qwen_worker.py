@@ -59,7 +59,6 @@ def _require_infer_ops() -> dict[str, Any]:
             get_opapi_lib_path,
             get_opp_vendor_dir,
         )
-        from infer_ops.ops import attention as attention_ops  # type: ignore[import-not-found]
         from infer_ops.ops import comm_norm as comm_norm_ops  # type: ignore[import-not-found]
         from infer_ops.ops import dspark as dspark_ops  # type: ignore[import-not-found]
         from infer_ops.ops import gdn as gdn_ops  # type: ignore[import-not-found]
@@ -82,7 +81,6 @@ def _require_infer_ops() -> dict[str, Any]:
         "bootstrap_opp_env": bootstrap_opp_env,
         "get_opapi_lib_path": get_opapi_lib_path,
         "get_opp_vendor_dir": get_opp_vendor_dir,
-        "attention": attention_ops,
         "comm_norm": comm_norm_ops,
         "dspark": dspark_ops,
         "fusion": fusion_ops,
@@ -90,6 +88,29 @@ def _require_infer_ops() -> dict[str, Any]:
         "quant": quant_ops,
     }
     return _INFER_OPS_MODULES
+
+
+_ATTENTION_OP_CACHE: tuple[bool, Any] | None = None
+
+
+def _get_split_qkv_rmsnorm_rope():
+    """Lazily resolve ``infer_ops.ops.attention.split_qkv_rmsnorm_rope`` on demand."""
+    global _ATTENTION_OP_CACHE
+    if _ATTENTION_OP_CACHE is not None:
+        return _ATTENTION_OP_CACHE[1]
+    mods = _INFER_OPS_MODULES
+    if isinstance(mods, dict) and "attention" in mods:
+        fn = getattr(mods["attention"], "split_qkv_rmsnorm_rope", None)
+        return fn if callable(fn) else None
+    try:
+        from infer_ops.ops import attention as attention_ops  # type: ignore[import-not-found]
+    except ImportError:
+        _ATTENTION_OP_CACHE = (True, None)
+        return None
+    fn = getattr(attention_ops, "split_qkv_rmsnorm_rope", None)
+    resolved = fn if callable(fn) else None
+    _ATTENTION_OP_CACHE = (True, resolved)
+    return resolved
 
 
 def install_xllm_ops_shim(force: bool = True) -> types.ModuleType:
@@ -126,12 +147,71 @@ def install_xllm_ops_shim(force: bool = True) -> types.ModuleType:
     return mod
 
 
+def _has_active_lora(mod) -> bool:
+    if mod is None:
+        return False
+    return (
+        hasattr(mod, "punica_wrapper")
+        or hasattr(mod, "lora_a_stacked")
+        or hasattr(mod, "lora_b_stacked")
+        or hasattr(mod, "base_layer")
+        or "lora" in type(mod).__name__.lower()
+    )
+
+
 def _is_w8a8_dynamic_linear(mod) -> bool:
+    if mod is None or _has_active_lora(mod):
+        return False
     qm = getattr(mod, "quant_method", None)
     if qm is None:
         return False
     inner = getattr(qm, "quant_method", qm)
-    return "W8A8Dynamic" in type(inner).__name__
+    try:
+        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
+            AscendW8A8DynamicLinearMethod,
+        )
+    except ImportError:
+        return False
+    if not isinstance(inner, AscendW8A8DynamicLinearMethod):
+        return False
+    # Reject subclasses that override apply() (e.g., FP8 dynamic) or use non-int8 activations.
+    if type(inner).apply is not AscendW8A8DynamicLinearMethod.apply:
+        return False
+    return getattr(inner, "act_quant_type", None) == torch.int8
+
+
+def _is_unquantized_bf16_linear(mod) -> bool:
+    """Verify a linear projection is genuinely unquantized BF16 without LoRA or custom transforms."""
+    if mod is None or _has_active_lora(mod):
+        return False
+    custom_op = getattr(mod, "custom_op", None)
+    if custom_op is not None and type(custom_op).__name__ != "CustomReplicatedOp":
+        return False
+    w_param = getattr(mod, "weight", None)
+    if w_param is None or w_param.data.ndim != 2 or w_param.data.dtype != torch.bfloat16:
+        return False
+    for quant_attr in (
+        "weight_scale",
+        "weight_offset",
+        "input_scale",
+        "input_offset",
+        "deq_scale",
+        "quant_bias",
+    ):
+        if getattr(mod, quant_attr, None) is not None:
+            return False
+    qm = getattr(mod, "quant_method", None)
+    if qm is None:
+        return True
+    inner = getattr(qm, "quant_method", qm)
+    return "unquantized" in type(inner).__name__.lower()
+
+
+def _unpack_w8a8_weight_kn(w_packed: torch.Tensor) -> torch.Tensor:
+    """Invert ``pack_w8a8_weight``: [N//128, K//32, 128, 32] -> dense [K, N] INT8."""
+    n_blk, k_blk, m_sz, k_sz = w_packed.shape
+    w_nk = w_packed.transpose(1, 2).reshape(n_blk * m_sz, k_blk * k_sz)
+    return w_nk.transpose(0, 1).contiguous()
 
 
 def _get_p2p_ar_config(fused_mod) -> tuple[int, int]:
@@ -171,10 +251,11 @@ def _get_dspark_max_batch(dspark_mod) -> int:
         kernel_max_b = int(fn())
     else:
         kernel_max_b = int(getattr(dspark_mod, "MAX_MARKOV_BATCH", 32))
+    hard_cap = max(1, min(64, kernel_max_b))
     env_max_b = os.environ.get("INFER_OPS_DSPARK_MAX_BATCH")
     if env_max_b is not None and env_max_b.strip():
-        return max(1, min(64, int(env_max_b.strip())))
-    return max(1, min(64, kernel_max_b))
+        return max(1, min(hard_cap, int(env_max_b.strip())))
+    return hard_cap
 
 
 def _has_fused_ext_attr(fused_mod, attr: str, provider_key: str | None = None) -> bool:
@@ -209,6 +290,7 @@ class _InferOpsFusedRuntime:
         self.ar_ring_bytes_per_peer = 3956736
         self.ag_ring_bytes_per_peer = 16785408
         self.max_p2p_ag_elems = 4194304
+        self.has_split_qkv_rmsnorm_rope = False
         self.has_swiglu_dynamic_quant = False
         self.has_gated_attn_dynamic_quant = False
         self.has_w8a8_quant_matmul = False
@@ -239,6 +321,7 @@ class _InferOpsFusedRuntime:
         self.max_p2p_tokens, self.ar_ring_bytes_per_peer = _get_p2p_ar_config(fused)
         self.ag_ring_bytes_per_peer = int(getattr(fused, "P2P_AG_RING_BYTES_PER_PEER", 16785408))
         self.max_p2p_ag_elems = 67108864 if hasattr(fused, "P2P_AG_RING_BYTES_PER_PEER") else 4194304
+        self.has_split_qkv_rmsnorm_rope = _get_split_qkv_rmsnorm_rope() is not None
         self.has_swiglu_dynamic_quant = (
             fusion is not None
             and hasattr(fusion, "swiglu_dynamic_quant")
@@ -265,11 +348,13 @@ class _InferOpsFusedRuntime:
                 "dspark_context_kv_norm_rope_scatter",
             )
         )
+        provider_zeroes_padding = bool(getattr(mods["gdn"], "FULL_DECODE_ZEROES_PADDING", False))
         env_gdn_empty = os.environ.get("INFER_OPS_GDN_EMPTY_OUT")
         if env_gdn_empty is not None and env_gdn_empty.strip():
-            self.gdn_empty_out = env_gdn_empty.strip() == "1"
+            # Environment toggle may disable empty-out optimization, never override provider safety.
+            self.gdn_empty_out = provider_zeroes_padding and (env_gdn_empty.strip() == "1")
         else:
-            self.gdn_empty_out = bool(getattr(mods["gdn"], "FULL_DECODE_ZEROES_PADDING", False))
+            self.gdn_empty_out = provider_zeroes_padding
 
         if self.tp_size > 1 and fused.has_shmem():
             dev_idx = int(torch.npu.current_device())
@@ -277,7 +362,12 @@ class _InferOpsFusedRuntime:
             fused.ensure_acl_device(dev_idx)
 
             uid_box = [fused.get_shmem_unique_id() if self.tp_rank == 0 else b""]
-            dist.broadcast_object_list(uid_box, src=0, group=tp.cpu_group)
+            src_rank = (
+                int(dist.get_global_rank(tp.cpu_group, 0))
+                if (tp.cpu_group is not None and hasattr(dist, "get_global_rank"))
+                else 0
+            )
+            dist.broadcast_object_list(uid_box, src=src_rank, group=tp.cpu_group)
 
             heap_bytes = _compute_shmem_heap_bytes(
                 self.tp_size, self.ar_ring_bytes_per_peer, self.enable_ag
@@ -324,7 +414,6 @@ class _InferOpsFusedRuntime:
         fusion = self._mods.get("fusion")
         gdn = self._mods["gdn"]
         quant = self._mods.get("quant")
-        split_qkv_rmsnorm_rope = self._mods["attention"].split_qkv_rmsnorm_rope
 
         # Op 1: P2P AllReduce + Add + RMSNorm (BF16 output; gamma_offset=1.0 target / 0.0 DSpark)
         def p2p_ar_rmsnorm_impl(
@@ -463,8 +552,11 @@ class _InferOpsFusedRuntime:
             num_q_heads: int,
             num_kv_heads: int,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            fn = _get_split_qkv_rmsnorm_rope()
+            if fn is None:
+                raise RuntimeError("infer_ops.ops.attention.split_qkv_rmsnorm_rope is unavailable")
             rt._record("split_qkv_rmsnorm_rope")
-            return split_qkv_rmsnorm_rope(
+            return fn(
                 qkvg, q_weight, k_weight, cos_sin_cache, positions, eps, num_q_heads, num_kv_heads
             )
 
@@ -720,7 +812,7 @@ class _InferOpsFusedRuntime:
                 z_size = layer.value_dim // layer.tp_size
                 mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             ba, _ = layer.in_proj_ba(x_bf16)
-            z_3d = z.reshape(z.size(0), -1, layer.head_v_dim)
+            z_3d = z.reshape(z.size(0), z.shape[-1] // layer.head_v_dim, layer.head_v_dim)
             b, a = layer._split_ba_for_tp(ba)
             b = b.contiguous()
             a = a.contiguous()
@@ -771,7 +863,8 @@ class _InferOpsFusedRuntime:
                 return fusion.swiglu_dynamic_quant(gate_up)
             rt._record("fallback_swiglu_dynamic_quant")
             act = torch_npu.npu_swiglu(gate_up, dim=-1)
-            return torch_npu.npu_dynamic_quant(act, dst_type=torch.int8)
+            q_out, sc_out = torch_npu.npu_dynamic_quant(act, dst_type=torch.int8)
+            return q_out, sc_out.reshape(-1)
 
         def swiglu_dynamic_quant_fake(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             out_shape = tuple(gate_up.shape[:-1]) + (gate_up.shape[-1] // 2,)
@@ -795,6 +888,11 @@ class _InferOpsFusedRuntime:
             gate: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             last_dim = attn_out.shape[-1]
+            if attn_out.numel() != gate.numel() or gate.shape[-1] != last_dim:
+                raise ValueError(
+                    f"gated_attn_dynamic_quant shape mismatch: attn_out={tuple(attn_out.shape)}, "
+                    f"gate={tuple(gate.shape)}"
+                )
             if (
                 rt.has_gated_attn_dynamic_quant
                 and fusion is not None
@@ -802,8 +900,6 @@ class _InferOpsFusedRuntime:
                 and gate.dtype == torch.bfloat16
                 and attn_out.ndim >= 2
                 and attn_out.numel() > 0
-                and attn_out.numel() == gate.numel()
-                and gate.shape[-1] == last_dim
                 and last_dim >= 64
                 and (last_dim % 64) == 0
             ):
@@ -814,8 +910,10 @@ class _InferOpsFusedRuntime:
                     gate = gate.contiguous()
                 return fusion.gated_attn_dynamic_quant(attn_out, gate)
             rt._record("fallback_gated_attn_dynamic_quant")
-            gated = attn_out * torch.sigmoid(gate)
-            return torch_npu.npu_dynamic_quant(gated, dst_type=torch.int8)
+            gate_aligned = gate if gate.shape == attn_out.shape else gate.reshape(attn_out.shape)
+            gated = attn_out * torch.sigmoid(gate_aligned)
+            q_out, sc_out = torch_npu.npu_dynamic_quant(gated, dst_type=torch.int8)
+            return q_out, sc_out.reshape(-1)
 
         def gated_attn_dynamic_quant_fake(
             attn_out: torch.Tensor,
@@ -933,6 +1031,7 @@ class _InferOpsFusedRuntime:
             "max_p2p_tokens": self.max_p2p_tokens,
             "ar_ring_bytes_per_peer": self.ar_ring_bytes_per_peer,
             "capabilities": {
+                "split_qkv_rmsnorm_rope": self.has_split_qkv_rmsnorm_rope,
                 "swiglu_dynamic_quant": self.has_swiglu_dynamic_quant,
                 "gated_attn_dynamic_quant": self.has_gated_attn_dynamic_quant,
                 "w8a8_quant_matmul": self.has_w8a8_quant_matmul,
@@ -1028,8 +1127,18 @@ def _install_class_forward_hooks() -> None:
 
     def fused_w8a8_apply(self, layer, x, bias=None, tp_rank=0):
         w_packed = getattr(layer, "_infer_ops_w8a8_packed_weight", None)
-        if w_packed is None or bias is not None or self.act_quant_type != torch.int8:
+        if w_packed is None:
             return orig_w8a8_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
+        is_inplace = bool(getattr(layer, "_infer_ops_w8a8_inplace", False)) or layer.weight.data.numel() == 0
+
+        # Fast-path non-in-place fallback for plain tensors without redundant dynamic quantization
+        if (
+            not is_inplace
+            and not isinstance(x, PreparedLinearInput)
+            and (bias is not None or self.act_quant_type != torch.int8 or x.dtype != torch.bfloat16)
+        ):
+            return orig_w8a8_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
+
         if isinstance(x, PreparedLinearInput):
             quantized_x = x.quantized
             assert x.scale is not None
@@ -1038,33 +1147,72 @@ def _install_class_forward_hooks() -> None:
         else:
             quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
             output_dtype = x.dtype
-        if output_dtype != torch.bfloat16:
-            return orig_w8a8_apply(self, layer, x, bias=bias, tp_rank=tp_rank)
-        need_unsqz = False
-        if pertoken_scale.dim() == 2:
-            need_unsqz = True
-            quantized_x = quantized_x.squeeze(dim=1)
-            pertoken_scale = pertoken_scale.squeeze(dim=1)
+
+        if quantized_x.ndim < 2:
+            raise ValueError(f"Expected >=2D quantized activation, got shape={tuple(quantized_x.shape)}")
+        orig_leading = tuple(quantized_x.shape[:-1])
+        k_dim = int(quantized_x.shape[-1])
+        num_tokens = 1
+        for d in orig_leading:
+            num_tokens *= int(d)
+        if pertoken_scale.numel() != num_tokens:
+            raise ValueError(
+                f"pertoken_scale numel={pertoken_scale.numel()} != activation tokens={num_tokens} "
+                f"(x.shape={tuple(quantized_x.shape)}, scale.shape={tuple(pertoken_scale.shape)})"
+            )
+        q_2d = quantized_x.reshape(num_tokens, k_dim)
+        sc_1d = pertoken_scale.reshape(num_tokens)
+
+        if bias is not None or self.act_quant_type != torch.int8 or output_dtype != torch.bfloat16:
+            if not is_inplace:
+                x_fb = (
+                    PreparedLinearInput(q_2d, sc_1d, output_dtype)
+                    if isinstance(x, PreparedLinearInput)
+                    else x.reshape(num_tokens, k_dim)
+                )
+                output = orig_w8a8_apply(self, layer, x_fb, bias=bias, tp_rank=tp_rank)
+            elif num_tokens == 0:
+                output = torch.empty(
+                    (0, layer._infer_ops_w8a8_scale_bf16.shape[0]),
+                    dtype=output_dtype,
+                    device=q_2d.device,
+                )
+            else:
+                # Never delegate to orig_w8a8_apply with an emptied weight; reconstruct dense [K, N].
+                w_kn = _unpack_w8a8_weight_kn(w_packed)
+                w_scale = layer.weight_scale.data if hasattr(layer, "weight_scale") else layer._infer_ops_w8a8_scale_bf16
+                output = torch_npu.npu_quant_matmul(
+                    q_2d,
+                    w_kn,
+                    w_scale,
+                    pertoken_scale=sc_1d,
+                    bias=bias if self.act_quant_type == torch.int8 else None,
+                    output_dtype=output_dtype,
+                )
+            if len(orig_leading) != 1:
+                output = output.reshape(*orig_leading, output.shape[-1])
+            return output
+
         max_m = int(getattr(layer, "_infer_ops_w8a8_max_m", 0))
         if max_m <= 0:
             output = torch.ops.vllm.infer_ops_w8a8_quant_matmul(
-                quantized_x,
+                q_2d,
                 w_packed,
                 layer._infer_ops_w8a8_scale_bf16,
-                pertoken_scale,
+                sc_1d,
             )
         else:
             output = torch.ops.vllm.infer_ops_w8a8_quant_matmul_hybrid(
-                quantized_x,
+                q_2d,
                 w_packed,
                 layer._infer_ops_w8a8_scale_bf16,
-                pertoken_scale,
+                sc_1d,
                 layer.weight,
                 layer.weight_scale,
                 max_m,
             )
-        if need_unsqz:
-            output = output.unsqueeze(dim=1)
+        if len(orig_leading) != 1:
+            output = output.reshape(*orig_leading, output.shape[-1])
         return output
 
     AscendW8A8DynamicLinearMethod.apply = fused_w8a8_apply
@@ -1114,7 +1262,7 @@ def _install_class_forward_hooks() -> None:
             mixed_qkv, _ = self.in_proj_qkv(qkv_in)
             ba, _ = self.in_proj_ba(ba_in)
             z, _ = self.in_proj_z(z_in)
-            z = z.reshape(z.size(0), -1, self.head_v_dim)
+            z = z.reshape(z.size(0), z.shape[-1] // self.head_v_dim, self.head_v_dim)
             b, a = self._split_ba_for_tp(ba)
             b = b.contiguous()
             a = a.contiguous()
@@ -1125,7 +1273,7 @@ def _install_class_forward_hooks() -> None:
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
                 mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-                z = z.reshape(z.size(0), -1, self.head_v_dim)
+                z = z.reshape(z.size(0), z.shape[-1] // self.head_v_dim, self.head_v_dim)
                 ba, _ = self.in_proj_ba(ba_in)
                 b, a = self._split_ba_for_tp(ba)
                 b = b.contiguous()
@@ -1204,37 +1352,61 @@ def _install_class_forward_hooks() -> None:
         layer0 = self.layers[self.start_layer]
         residual = hidden_states
         h0 = layer0.input_layernorm(hidden_states)
-        q_cur, sc_cur = torch_npu.npu_dynamic_quant(h0, dst_type=torch.int8)
+        if getattr(layer0, "_infer_ops_needs_quant", True):
+            q_cur, sc_cur = torch_npu.npu_dynamic_quant(h0, dst_type=torch.int8)
+        else:
+            q_cur, sc_cur = None, None
         bf16_cur: torch.Tensor | None = h0
         act_dtype = residual.dtype
 
         for offset in range(num_layers):
             layer_idx = self.start_layer + offset
             layer = self.layers[layer_idx]
-            x_in = PreparedLinearInput(q_cur, sc_cur, act_dtype)
 
             if layer.layer_type == "linear_attention":
-                if getattr(layer, "_infer_ops_needs_bf16", False):
-                    partial_h = layer.linear_attn(hidden_states=x_in, bf16_hidden_states=bf16_cur)
+                if getattr(layer, "_infer_ops_needs_quant", True):
+                    x_in = PreparedLinearInput(q_cur, sc_cur, act_dtype)
+                    if getattr(layer, "_infer_ops_needs_bf16", False):
+                        partial_h = layer.linear_attn(hidden_states=x_in, bf16_hidden_states=bf16_cur)
+                    else:
+                        partial_h = layer.linear_attn(hidden_states=x_in)
                 else:
-                    partial_h = layer.linear_attn(hidden_states=x_in)
+                    partial_h = layer.linear_attn(hidden_states=bf16_cur)
             else:
-                partial_h = layer.self_attn(hidden_states=x_in, positions=positions)
+                if getattr(layer, "_infer_ops_attn_qkv_quant", True):
+                    partial_h = layer.self_attn(
+                        hidden_states=PreparedLinearInput(q_cur, sc_cur, act_dtype),
+                        positions=positions,
+                    )
+                else:
+                    partial_h = layer.self_attn(hidden_states=bf16_cur, positions=positions)
 
-            # Site A: Attention/GDN out_proj (unreduced) -> P2P AR + Add + GemmaRMSNorm + Quant -> MLP
-            q_mlp, sc_mlp, residual = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm_quant(
-                partial_h,
-                residual,
-                layer.post_attention_layernorm.weight,
-                float(layer.post_attention_layernorm.variance_epsilon),
-                1.0,
-            )
-            partial_h = layer.mlp(PreparedLinearInput(q_mlp, sc_mlp, act_dtype))
+            # Site A: Attention/GDN out_proj (unreduced) -> P2P AR + Add + GemmaRMSNorm (+ Quant) -> MLP
+            if getattr(layer, "_infer_ops_mlp_quant", True):
+                q_mlp, sc_mlp, residual = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm_quant(
+                    partial_h,
+                    residual,
+                    layer.post_attention_layernorm.weight,
+                    float(layer.post_attention_layernorm.variance_epsilon),
+                    1.0,
+                )
+                partial_h = layer.mlp(PreparedLinearInput(q_mlp, sc_mlp, act_dtype))
+            else:
+                h_mlp, residual = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm(
+                    partial_h,
+                    residual,
+                    layer.post_attention_layernorm.weight,
+                    float(layer.post_attention_layernorm.variance_epsilon),
+                    1.0,
+                )
+                partial_h = layer.mlp(h_mlp)
 
             # Site B: MLP down_proj (unreduced) -> Next layer input_layernorm (or final model.norm)
             if offset + 1 < num_layers:
                 next_layer = self.layers[layer_idx + 1]
-                if getattr(next_layer, "_infer_ops_needs_bf16", False):
+                next_needs_quant = getattr(next_layer, "_infer_ops_needs_quant", True)
+                next_needs_bf16 = getattr(next_layer, "_infer_ops_needs_bf16", False)
+                if next_needs_quant and next_needs_bf16:
                     q_cur, sc_cur, residual, bf16_cur = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm_quant_dual(
                         partial_h,
                         residual,
@@ -1242,7 +1414,7 @@ def _install_class_forward_hooks() -> None:
                         float(next_layer.input_layernorm.variance_epsilon),
                         1.0,
                     )
-                else:
+                elif next_needs_quant:
                     q_cur, sc_cur, residual = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm_quant(
                         partial_h,
                         residual,
@@ -1251,6 +1423,15 @@ def _install_class_forward_hooks() -> None:
                         1.0,
                     )
                     bf16_cur = None
+                else:
+                    bf16_cur, residual = torch.ops.vllm.infer_ops_p2p_ar_rmsnorm(
+                        partial_h,
+                        residual,
+                        next_layer.input_layernorm.weight,
+                        float(next_layer.input_layernorm.variance_epsilon),
+                        1.0,
+                    )
+                    q_cur, sc_cur = None, None
                 if (layer_idx + 1) in aux_layers:
                     aux_hidden_states.append(residual)
             else:
@@ -1350,6 +1531,8 @@ def _maybe_enable_w8a8_proj(quant_ops, proj, max_m: int) -> bool:
     """Pack a single W8A8_DYNAMIC linear weight for ``xllm_w8a8_quant_matmul``."""
     if quant_ops is None or proj is None or not _is_w8a8_dynamic_linear(proj):
         return False
+    if getattr(proj, "custom_op", None) is not None:
+        return False
     if getattr(proj, "bias", None) is not None:
         return False
     w_param = getattr(proj, "weight", None)
@@ -1378,6 +1561,7 @@ def _maybe_enable_w8a8_proj(quant_ops, proj, max_m: int) -> bool:
     proj._infer_ops_w8a8_packed_weight = w_packed
     proj._infer_ops_w8a8_scale_bf16 = ws_bf16
     proj._infer_ops_w8a8_max_m = int(max_m)
+    proj._infer_ops_w8a8_inplace = max_m <= 0
     if max_m <= 0:
         # In-place zero-extra-HBM replacement when all M route to xllm_w8a8_quant_matmul
         proj.weight.data = torch.empty(0, dtype=torch.int8, device=w_raw.device)
@@ -1415,7 +1599,15 @@ def _enable_target_hooks(
     }
     layers = list(islice(qwen_model.layers, qwen_model.start_layer, qwen_model.end_layer))
 
-    if enable_rope:
+    has_rope_op = _RT.has_split_qkv_rmsnorm_rope or (
+        not _RT.initialized
+        and (
+            callable(getattr(mods.get("attention"), "split_qkv_rmsnorm_rope", None))
+            if "attention" in mods
+            else _get_split_qkv_rmsnorm_rope() is not None
+        )
+    )
+    if enable_rope and has_rope_op:
         rope_layers = 0
         gated_attn_quant_layers = 0
         shared_cs_bf16: dict[tuple, torch.Tensor] = {}
@@ -1485,19 +1677,35 @@ def _enable_target_hooks(
     if enable_ar:
         assert get_pp_group().world_size == 1, "PP=1 required for fused AR+Norm"
         assert not getattr(qwen_model, "use_sequence_parallel", False), "SP must be disabled"
-        gdn_count = 0
-        gdn_dual_count = 0
-        full_count = 0
+        # Preflight all layers before mutating any projection's reduce_results flag.
         for layer in layers:
             assert not getattr(layer, "layer_scale", False), "layer_scale unsupported in fused path"
             assert layer.mlp.down_proj.bias is None
+            if layer.layer_type == "linear_attention":
+                assert layer.linear_attn.out_proj.bias is None
+            elif layer.layer_type == "full_attention":
+                assert layer.self_attn.o_proj.bias is None
+            else:
+                raise ValueError(f"Unexpected layer_type={layer.layer_type}")
+
+        gdn_count = 0
+        gdn_dual_count = 0
+        full_count = 0
+        ar_quant_sites = 0
+        ar_bf16_sites = 1  # final model.norm site is always BF16
+        for idx_l, layer in enumerate(layers):
             layer.mlp.down_proj.reduce_results = False
             if getattr(layer.mlp.down_proj, "custom_op", None) is not None:
                 layer.mlp.down_proj.custom_op.update_attrs()
+            mlp_quant = _is_w8a8_dynamic_linear(getattr(layer.mlp, "gate_up_proj", None))
+            layer._infer_ops_mlp_quant = mlp_quant
+            if mlp_quant:
+                ar_quant_sites += 1
+            else:
+                ar_bf16_sites += 1
 
             if layer.layer_type == "linear_attention":
                 la = layer.linear_attn
-                assert la.out_proj.bias is None
                 la.out_proj.reduce_results = False
                 if getattr(la.out_proj, "custom_op", None) is not None:
                     la.out_proj.custom_op.update_attrs()
@@ -1512,15 +1720,23 @@ def _enable_target_hooks(
                 la._infer_ops_qkv_quant = qkv_quant
                 la._infer_ops_z_quant = z_quant
                 la._infer_ops_ba_quant = ba_quant
+                needs_quant = bool(qkv_quant or z_quant or ba_quant)
                 needs_bf16 = not (qkv_quant and z_quant and ba_quant)
+                layer._infer_ops_needs_quant = needs_quant
                 layer._infer_ops_needs_bf16 = needs_bf16
-                if needs_bf16:
+                if needs_quant and needs_bf16:
                     gdn_dual_count += 1
+                if idx_l > 0:
+                    if needs_quant:
+                        ar_quant_sites += 1
+                    else:
+                        ar_bf16_sites += 1
 
-                # Enable MegaGdnFullDecode (zero-copy FRACTAL_NZ qkv/z or merged qkvz + sliced ND BF16 ba)
+                # Enable MegaGdnFullDecode (zero-copy FRACTAL_NZ qkv/z or merged qkvz + verified BF16 ba)
                 la._infer_ops_full_decode_ready = False
                 has_sep_qkv_z = hasattr(la, "in_proj_qkv") and hasattr(la, "in_proj_z")
                 has_merged_qkvz = hasattr(la, "in_proj_qkvz") and (not getattr(la, "gqa_interleaved_layout", False))
+                ba_is_unquant_bf16 = _is_unquantized_bf16_linear(ba_proj)
                 if (
                     enable_gdn_inproj
                     and gdn_ops.has_full_decode()
@@ -1528,10 +1744,20 @@ def _enable_target_hooks(
                     and hasattr(la, "in_proj_ba")
                     and qkv_quant
                     and z_quant
-                    and (not ba_quant)
+                    and ba_is_unquant_bf16
                     and (
-                        (has_sep_qkv_z and la.in_proj_qkv.bias is None and la.in_proj_z.bias is None)
-                        or (has_merged_qkvz and la.in_proj_qkvz.bias is None)
+                        (
+                            has_sep_qkv_z
+                            and la.in_proj_qkv.bias is None
+                            and la.in_proj_z.bias is None
+                            and getattr(la.in_proj_qkv, "custom_op", None) is None
+                            and getattr(la.in_proj_z, "custom_op", None) is None
+                        )
+                        or (
+                            has_merged_qkvz
+                            and la.in_proj_qkvz.bias is None
+                            and getattr(la.in_proj_qkvz, "custom_op", None) is None
+                        )
                     )
                     and la.in_proj_ba.bias is None
                     and vllm_gdn_mod._layer_supports_mega_gdn(la)
@@ -1640,25 +1866,59 @@ def _enable_target_hooks(
                             gdn_ops.prepare_device(w_qkv_nz.device, conv_dim=conv_dim, nv=nv_local)
                             info["gdn_full_decode_layers"] += 1
                 gdn_count += 1
-            elif layer.layer_type == "full_attention":
-                assert layer.self_attn.o_proj.bias is None
+            else:
                 layer.self_attn.o_proj.reduce_results = False
                 if getattr(layer.self_attn.o_proj, "custom_op", None) is not None:
                     layer.self_attn.o_proj.custom_op.update_attrs()
-                layer._infer_ops_needs_bf16 = False
+                attn_qkv_quant = _is_w8a8_dynamic_linear(getattr(layer.self_attn, "qkv_proj", None))
+                layer._infer_ops_attn_qkv_quant = attn_qkv_quant
+                layer._infer_ops_needs_quant = attn_qkv_quant
+                layer._infer_ops_needs_bf16 = not attn_qkv_quant
+                if idx_l > 0:
+                    if attn_qkv_quant:
+                        ar_quant_sites += 1
+                    else:
+                        ar_bf16_sites += 1
                 full_count += 1
-            else:
-                raise ValueError(f"Unexpected layer_type={layer.layer_type}")
 
         qwen_model._infer_ops_fused_ar_norm_quant = True
         info["ar_norm_quant"] = {
             "gdn_layers": gdn_count,
             "gdn_dual_bf16_layers": gdn_dual_count,
             "full_attn_layers": full_count,
-            "ar_norm_quant_sites": 2 * len(layers) - 1,
-            "ar_norm_bf16_sites": 1,
+            "ar_norm_quant_sites": ar_quant_sites,
+            "ar_norm_bf16_sites": ar_bf16_sites,
         }
     return info
+
+
+def _dspark_cache_tensor_identity(t: torch.Tensor) -> tuple:
+    fmt = int(torch_npu.get_npu_format(t)) if t.device.type == "npu" else -1
+    return (int(t.data_ptr()), tuple(t.shape), tuple(t.stride()), t.dtype, str(t.device), fmt)
+
+
+def _get_dspark_kv_cache_sig(drafter) -> tuple | None:
+    dspark_inner = getattr(getattr(drafter, "model", None), "model", None)
+    attn_layers = getattr(dspark_inner, "_attn_layers", None)
+    if not attn_layers:
+        return None
+    num_kv_heads = int(getattr(dspark_inner, "_num_kv_heads", 0))
+    sig = []
+    for attn in attn_layers:
+        kv_cache = getattr(attn, "kv_cache", None)
+        if kv_cache is None or len(kv_cache) < 2:
+            return None
+        impl = getattr(attn, "impl", None)
+        use_bnsd = bool(getattr(impl, "use_bnsd_kv_cache", False))
+        sig.append(
+            (
+                use_bnsd,
+                num_kv_heads,
+                _dspark_cache_tensor_identity(kv_cache[0]),
+                _dspark_cache_tensor_identity(kv_cache[1]),
+            )
+        )
+    return tuple(sig)
 
 
 class _DsparkDraftGraphEntry:
@@ -1680,6 +1940,7 @@ class _DsparkDraftGraphEntry:
         "bt_groups",
         "per_layer_meta",
         "layer_names",
+        "kv_cache_sig",
     )
 
     def __init__(
@@ -1697,6 +1958,7 @@ class _DsparkDraftGraphEntry:
         bt_groups: list[tuple[str, torch.Tensor]],
         per_layer_meta: dict,
         layer_names: tuple[str, ...],
+        kv_cache_sig: tuple | None = None,
     ) -> None:
         self.b_pad = b_pad
         self.k_steps = k_steps
@@ -1713,6 +1975,7 @@ class _DsparkDraftGraphEntry:
         self.bt_groups = bt_groups
         self.per_layer_meta = per_layer_meta
         self.layer_names = layer_names
+        self.kv_cache_sig = kv_cache_sig
 
 
 class _DsparkDraftGraphRunner:
@@ -1739,6 +2002,10 @@ class _DsparkDraftGraphRunner:
         self.update_stream: torch.npu.Stream | None = None
         self.disabled = False
 
+    def invalidate(self) -> None:
+        """Drop all captured graphs (e.g., when backing KV caches are reallocated)."""
+        self.entries.clear()
+
     def _select_bucket(self, num_blk: int) -> int | None:
         for b in self.buckets:
             if num_blk <= b:
@@ -1756,6 +2023,7 @@ class _DsparkDraftGraphRunner:
         drafter,
         num_blk: int,
         num_input_tokens: int,
+        q_per_req: int,
     ) -> tuple[object, dict, tuple[str, ...]] | None:
         from vllm.forward_context import get_forward_context
         from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1767,19 +2035,21 @@ class _DsparkDraftGraphRunner:
         layer_names = tuple(getattr(drafter, "attn_layer_names", ()))
         if not layer_names:
             return None
+        expected_cum_q = [q_per_req * (i + 1) for i in range(num_blk)]
         for ln in layer_names:
             m = live_meta.get(ln)
             if m is None:
                 return None
+            actual_q = getattr(m, "actual_seq_lengths_q", None)
             if (
                 getattr(m, "block_tables", None) is None
                 or getattr(m, "slot_mapping", None) is None
                 or getattr(m, "seq_lens_list", None) is None
-                or getattr(m, "actual_seq_lengths_q", None) is None
+                or actual_q is None
                 or getattr(m, "attn_state", None) == AscendAttentionState.PrefillNoCache
                 or len(m.seq_lens_list) < num_blk
-                or len(m.actual_seq_lengths_q) < num_blk
-                or int(m.actual_seq_lengths_q[-1]) != num_input_tokens
+                or len(actual_q) != num_blk
+                or [int(x) for x in actual_q] != expected_cum_q
                 or m.slot_mapping.shape[0] < num_input_tokens
                 or m.block_tables.shape[0] < num_blk
             ):
@@ -1810,7 +2080,7 @@ class _DsparkDraftGraphRunner:
             _RT._record("dspark_aclgraph_fallback_shape")
             return None
 
-        extracted = self._extract_valid_live_meta(drafter, num_blk, num_input_tokens)
+        extracted = self._extract_valid_live_meta(drafter, num_blk, num_input_tokens, q_per_req)
         if extracted is None:
             _RT._record("dspark_aclgraph_fallback_meta")
             return None
@@ -1819,13 +2089,29 @@ class _DsparkDraftGraphRunner:
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX
         from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph
 
+        live_kv_sig = _get_dspark_kv_cache_sig(drafter)
+        if live_kv_sig is None:
+            _RT._record("dspark_aclgraph_fallback_kv_sig")
+            return None
         key = (b_pad, k_steps, q_per_req)
         entry = self.entries.get(key)
+        if entry is not None and (
+            entry.kv_cache_sig is None
+            or entry.kv_cache_sig != live_kv_sig
+            or entry.layer_names != layer_names
+        ):
+            self.invalidate()
+            entry = None
 
         if entry is not None:
-            # Verify block_table width fits static buffer before replay
+            # Verify per-layer block_table width and metadata dtypes fit static buffers before replay
+            for ln, static_slot in entry.slot_groups:
+                if live_meta[ln].slot_mapping.dtype != static_slot.dtype:
+                    _RT._record("dspark_aclgraph_fallback_meta_dtype")
+                    return None
             for ln, static_bt in entry.bt_groups:
-                if live_meta[ln].block_tables.shape[1] > static_bt.shape[1]:
+                live_bt = live_meta[ln].block_tables
+                if live_bt.shape[1] > static_bt.shape[1] or live_bt.dtype != static_bt.dtype:
                     _RT._record("dspark_aclgraph_fallback_bt_width")
                     return None
 
@@ -1853,8 +2139,10 @@ class _DsparkDraftGraphRunner:
                 live_bt = live_meta[ln].block_tables
                 width = live_bt.shape[1]
                 static_bt[:num_blk, :width].copy_(live_bt[:num_blk, :width])
+                if width < static_bt.shape[1]:
+                    static_bt[:num_blk, width:].fill_(0)
                 if num_blk < b_pad:
-                    static_bt[num_blk:, :width].fill_(0)
+                    static_bt[num_blk:, :].fill_(0)
 
             pad_tail = [1] * (b_pad - num_blk)
             for ln in entry.layer_names:
@@ -1886,12 +2174,11 @@ class _DsparkDraftGraphRunner:
             static_seed_ids = torch.zeros((b_pad,), dtype=seed_ids.dtype, device=dev)
             static_out_buf = torch.empty((b_pad, k_steps), dtype=torch.int64, device=dev)
 
-            # Deduplicate slot_mapping and block_tables across draft layers by data_ptr
+            # Allocate independent static slot_mapping and block_tables per draft layer so
+            # replay remains exact even if per-layer metadata aliasing changes after capture.
             per_grp_bt = getattr(drafter, "_per_group_block_tables", {}) or {}
             max_pg_bt_cols = max((int(t.shape[1]) for t in per_grp_bt.values()), default=0)
 
-            slot_by_ptr: dict[int, torch.Tensor] = {}
-            bt_by_ptr: dict[int, torch.Tensor] = {}
             slot_groups: list[tuple[str, torch.Tensor]] = []
             bt_groups: list[tuple[str, torch.Tensor]] = []
             static_per_layer_meta: dict = {}
@@ -1902,21 +2189,15 @@ class _DsparkDraftGraphRunner:
 
             for ln in layer_names:
                 lm = live_meta[ln]
-                s_ptr = int(lm.slot_mapping.data_ptr())
-                if s_ptr not in slot_by_ptr:
-                    s_buf = torch.full((q_pad,), -1, dtype=lm.slot_mapping.dtype, device=dev)
-                    slot_by_ptr[s_ptr] = s_buf
-                    slot_groups.append((ln, s_buf))
-                b_ptr = int(lm.block_tables.data_ptr())
-                if b_ptr not in bt_by_ptr:
-                    bt_cols = max(int(lm.block_tables.shape[1]), max_pg_bt_cols)
-                    b_buf = torch.zeros((b_pad, bt_cols), dtype=lm.block_tables.dtype, device=dev)
-                    bt_by_ptr[b_ptr] = b_buf
-                    bt_groups.append((ln, b_buf))
+                s_buf = torch.full((q_pad,), -1, dtype=lm.slot_mapping.dtype, device=dev)
+                slot_groups.append((ln, s_buf))
+                bt_cols = max(int(lm.block_tables.shape[1]), max_pg_bt_cols)
+                b_buf = torch.zeros((b_pad, bt_cols), dtype=lm.block_tables.dtype, device=dev)
+                bt_groups.append((ln, b_buf))
 
                 sm = copy.copy(lm)
-                sm.slot_mapping = slot_by_ptr[s_ptr]
-                sm.block_tables = bt_by_ptr[b_ptr]
+                sm.slot_mapping = s_buf
+                sm.block_tables = b_buf
                 sm.num_actual_tokens = q_pad
                 sm.actual_seq_lengths_q = cum_q
                 sm.seq_lens_list = [1] * b_pad
@@ -1972,6 +2253,7 @@ class _DsparkDraftGraphRunner:
                 bt_groups=bt_groups,
                 per_layer_meta=static_per_layer_meta,
                 layer_names=layer_names,
+                kv_cache_sig=live_kv_sig,
             )
             _RT._record("dspark_aclgraph_capture")
         except Exception as exc:
@@ -2021,7 +2303,7 @@ def _prepare_dspark_scatter_cfg(dspark_inner, dspark_mod):
             shape_ref = tuple(k_c.shape)
         elif use_bnsd != use_bnsd_ref or tuple(k_c.shape) != shape_ref:
             return None
-        if getattr(impl, "key_cache", None) is None:
+        if getattr(impl, "key_cache", None) is not k_c or getattr(impl, "value_cache", None) is not v_c:
             impl.key_cache, impl.value_cache = k_c, v_c
         k_caches.append(k_c)
         v_caches.append(v_c)
@@ -2038,10 +2320,19 @@ def _prepare_dspark_scatter_cfg(dspark_inner, dspark_mod):
         bnsd_block_size = 0
         max_slots = int(shape_ref[0] * shape_ref[1])
 
-    key = (tuple(int(t.data_ptr()) for t in k_caches), tuple(int(t.data_ptr()) for t in v_caches))
+    key = (
+        bool(use_bnsd_ref),
+        num_kv_heads,
+        tuple(_dspark_cache_tensor_identity(t) for t in k_caches),
+        tuple(_dspark_cache_tensor_identity(t) for t in v_caches),
+    )
     cached = getattr(dspark_inner, "_infer_ops_dspark_scatter_cache", None)
     if cached is not None and cached[0] == key:
         return cached[1]
+    if cached is not None:
+        runner = getattr(dspark_inner, "_infer_ops_dspark_graph_runner", None)
+        if runner is not None and hasattr(runner, "invalidate"):
+            runner.invalidate()
     kv_ptrs = dspark_mod.pack_kv_cache_ptrs(k_caches, v_caches, device=k_caches[0].device)
     cfg = (kv_ptrs, max_slots, bnsd_block_size)
     dspark_inner._infer_ops_dspark_scatter_cache = (key, cfg)
@@ -2059,12 +2350,22 @@ def _normalize_dspark_slot_mapping(context_slot_mapping, num_layers: int, num_to
         if first.ndim != 1 or first.shape[0] < num_tokens or first.dtype not in (torch.int32, torch.int64):
             return None
         if all(
-            sm.data_ptr() == first.data_ptr() and sm.shape == first.shape and sm.dtype == first.dtype
+            sm.device == first.device
+            and sm.data_ptr() == first.data_ptr()
+            and sm.shape == first.shape
+            and sm.stride() == first.stride()
+            and sm.dtype == first.dtype
             for sm in context_slot_mapping[1:]
         ):
             sm_out = first[:num_tokens]
         else:
-            if any(sm.ndim != 1 or sm.shape[0] < num_tokens or sm.dtype != first.dtype for sm in context_slot_mapping):
+            if any(
+                sm.ndim != 1
+                or sm.shape[0] < num_tokens
+                or sm.dtype != first.dtype
+                or sm.device != first.device
+                for sm in context_slot_mapping
+            ):
                 return None
             sm_out = torch.stack([sm[:num_tokens] for sm in context_slot_mapping], dim=0)
         return sm_out.contiguous() if not sm_out.is_contiguous() else sm_out
@@ -2225,9 +2526,53 @@ def _enable_dspark_hooks(
             )
             if context_slot_mapping is None:
                 return
-            per_layer = isinstance(context_slot_mapping, (list, tuple))
-            for i in range(self._num_attn_layers):
-                sm = context_slot_mapping[i] if per_layer else context_slot_mapping
+            num_tok = int(all_kv_flat.shape[0])
+            num_l = int(self._num_attn_layers)
+            per_layer_seq = isinstance(context_slot_mapping, (list, tuple))
+            per_layer_2d = isinstance(context_slot_mapping, torch.Tensor) and context_slot_mapping.ndim == 2
+            # Validate all per-layer mappings upfront before mutating any layer KV cache.
+            layer_sms: list[torch.Tensor | None] = []
+            if per_layer_seq:
+                if len(context_slot_mapping) != num_l:
+                    raise ValueError(
+                        f"Expected {num_l} per-layer slot mappings, got {len(context_slot_mapping)}"
+                    )
+                for i, sm in enumerate(context_slot_mapping):
+                    if sm is None:
+                        layer_sms.append(None)
+                        continue
+                    if not isinstance(sm, torch.Tensor) or sm.ndim != 1 or sm.shape[0] < num_tok:
+                        raise ValueError(
+                            f"Invalid slot_mapping for layer {i}: expected 1D length >= {num_tok}, "
+                            f"got {tuple(sm.shape) if isinstance(sm, torch.Tensor) else type(sm)}"
+                        )
+                    layer_sms.append(sm[:num_tok] if sm.shape[0] > num_tok else sm)
+            elif per_layer_2d:
+                if context_slot_mapping.shape[0] != num_l or context_slot_mapping.shape[1] < num_tok:
+                    raise ValueError(
+                        f"Expected 2D context_slot_mapping of shape ({num_l}, >={num_tok}), "
+                        f"got {tuple(context_slot_mapping.shape)}"
+                    )
+                for i in range(num_l):
+                    layer_sms.append(context_slot_mapping[i, :num_tok])
+            else:
+                if (
+                    not isinstance(context_slot_mapping, torch.Tensor)
+                    or context_slot_mapping.ndim != 1
+                    or context_slot_mapping.shape[0] < num_tok
+                ):
+                    raise ValueError(
+                        f"Expected 1D context_slot_mapping of length >= {num_tok}, "
+                        f"got {tuple(context_slot_mapping.shape) if isinstance(context_slot_mapping, torch.Tensor) else type(context_slot_mapping)}"
+                    )
+                sm_shared = (
+                    context_slot_mapping[:num_tok]
+                    if context_slot_mapping.shape[0] > num_tok
+                    else context_slot_mapping
+                )
+                layer_sms = [sm_shared] * num_l
+
+            for i, sm in enumerate(layer_sms):
                 if sm is None:
                     continue
                 attn = self._attn_layers[i]
@@ -2277,8 +2622,23 @@ def _enable_dspark_hooks(
             w2_shard = w2_full[vocab_start : vocab_start + vocab_local].contiguous()
             d2t_param = getattr(drafter_model, "draft_id_to_target_id", None)
             d2t_i64 = d2t_param.to(torch.int64).contiguous() if d2t_param is not None else None
-            use_p2p = (_RT.tp_size > 1) and _RT.shmem_ready and (_RT.markov_ipc is not None)
+            lm_tp_size = int(getattr(lm_head, "tp_size", _RT.tp_size))
+            full_vocab = int(w2_full.shape[0])
+            vocab_is_sharded = (lm_tp_size > 1) or (vocab_local < full_vocab) or (vocab_start != 0)
+            use_p2p = vocab_is_sharded and (_RT.tp_size > 1) and _RT.shmem_ready and (_RT.markov_ipc is not None)
             lm_scale = float(getattr(lp, "scale", 1.0))
+
+            if vocab_is_sharded and not use_p2p:
+                logger.warning(
+                    "infer_ops DSpark Markov decode skipped: vocabulary is TP-sharded "
+                    "(tp_size=%d, vocab_local=%d/%d) but ACLSHMEM P2P is unavailable.",
+                    _RT.tp_size,
+                    vocab_local,
+                    full_vocab,
+                )
+                res["dspark_markov_decode"] = False
+                res["dspark_markov_mode"] = "skipped_sharded_no_shmem"
+                return res
 
             from vllm_ascend.spec_decode.llm_base_proposer import _split_draft_outputs
             from vllm_ascend.utils import lmhead_tp_enable
@@ -2291,6 +2651,7 @@ def _enable_dspark_hooks(
                 if enable_dspark_aclgraph
                 else None
             )
+            dspark_inner._infer_ops_dspark_graph_runner = graph_runner
 
             orig_run_merged_draft = drafter._run_merged_draft
 
@@ -2310,6 +2671,7 @@ def _enable_dspark_hooks(
                 use_prob = getattr(self, "_enable_probabilistic_draft_probs", False) and not dspark_has_vocab_mapping
                 if (
                     self.method != "dspark"
+                    or (vocab_is_sharded and not use_p2p)
                     or use_prob
                     or lmhead_tp_enable()
                     or getattr(self, "use_dflash2_selector", False)
@@ -2508,7 +2870,8 @@ class QwenFusedAscendWorker(NPUWorker):
         mods["bootstrap_opp_env"]()
         gdn_ops = mods["gdn"]
 
-        if os.environ.get("INFER_OPS_ENABLE_GDN_SHIM", "1") == "1":
+        enable_gdn_shim = os.environ.get("INFER_OPS_ENABLE_GDN_SHIM", "1") == "1"
+        if enable_gdn_shim:
             install_xllm_ops_shim(force=True)
             gdn_ops.initialize()
 
@@ -2519,7 +2882,7 @@ class QwenFusedAscendWorker(NPUWorker):
         result = super().load_model()
 
         if not fuse_non_gdn:
-            self.infer_ops_hooks = {"fuse_non_gdn": False, "gdn_shim": True}
+            self.infer_ops_hooks = {"fuse_non_gdn": False, "gdn_shim": enable_gdn_shim}
             return result
 
         opapi_lib = str(mods["get_opapi_lib_path"]())
@@ -2563,7 +2926,7 @@ class QwenFusedAscendWorker(NPUWorker):
             w8a8_projs=w8a8_projs,
         )
         hooks["fuse_non_gdn"] = True
-        hooks["gdn_shim"] = True
+        hooks["gdn_shim"] = enable_gdn_shim
 
         hooks["dspark_ar_norm"] = None
         if (enable_dspark_ar or enable_dspark_ops) and getattr(self.model_runner, "drafter", None) is not None:
