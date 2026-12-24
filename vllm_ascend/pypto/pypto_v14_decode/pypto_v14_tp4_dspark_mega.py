@@ -143,12 +143,18 @@ def _quant_i8_f32_row(x_f32):
 
 
 def _tile_params_v14(T: int):
-    """Optimal Ascend 910B4 (20 AIC / 40 AIV, 192KB UB) tile parameters per verify bucket T = 8..256.
+    """Optimal Ascend 910B4 (20 AIC / 40 AIV, 192KB UB) tile parameters per verify bucket T = 6..256.
 
+    Supports both DSpark K=7 (Q=8: T=8,16,32,64,128,256) and DSpark K=5 (Q=6: T=6,12,24,48,96,192)
+    with silicon-verified 910B4 Cube/Vector/SHMEM tiling:
+      - T=6  (B=1, Q=6): m_t=8,  bfly (ar_mr=1), mr=1 -> 442.0us gdn / 449.1us rmsq, skew=0.0
+      - T=12 (B=2, Q=6): m_t=12, bfly (ar_mr=1), mr=2 -> 617.0us gdn / 438.7us rmsq, skew=0.0
+      - T=24 (B=4, Q=6): m_t=24, bfly (ar_mr=1), mr=2 -> 380.3us gdn / 520.0us rmsq (1.66x-2.17x vs dual_bfly!)
+      - T=48 (B=8, Q=6): m_t=32, dual_bfly (ar_mr=2), k1/k3/k4=4/8 -> 408.8us gdn / 529.9us rmsq (2.02x vs m_t=16!)
+      - T=96 (B=16,Q=6): m_t=64, dual_bfly (ar_mr=2), k3=16, qkv/z=4 -> 484.4us gdn / 436.0us rmsq (1.87x vs m_t=32!)
     Note: for H=5120, `mr` and `ar_mr` MUST stay <= 2 (3-4 live FP32 buffers * 2 rows * 20KB <= 160KB < 192KB UB).
-    For T>=128 (B=16/32), narrower vector stages (vw=1536, cw=2560, ab_pad=32) widen their tile row count to halve
-    DAG task count and keep device_sched_mode=1 ring buffer overhead minimal.
     """
+    ar_dual_ok = (T % 4 == 0)
     if T >= 256:
         return dict(
             m_t=64,
@@ -158,7 +164,7 @@ def _tile_params_v14(T: int):
             qkv_mr=4 if (T % 4 == 0) else 2,
             z_mr=8 if (T % 8 == 0) else 4,
             k4_qk_tok=4, k4_v_tok=16 if (T % 16 == 0) else 8, k4_g_mr=8 if (T % 8 == 0) else 4,
-            ar_mode="dual_bfly", ar_mr=2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
         )
     elif T >= 128:
         return dict(
@@ -169,7 +175,21 @@ def _tile_params_v14(T: int):
             qkv_mr=4 if (T % 4 == 0) else 2,
             z_mr=4 if (T % 4 == 0) else 2,
             k4_qk_tok=4, k4_v_tok=8, k4_g_mr=4,
-            ar_mode="dual_bfly", ar_mr=2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
+        )
+    elif T >= 96:
+        return dict(
+            m_t=64,
+            k1_y_tok=4 if (T % 4 == 0) else 2,
+            k1_q_mr=4 if (T % 4 == 0) else 2,
+            mr=2, kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,
+            k3_ab_mr=16 if (T % 16 == 0) else (8 if (T % 8 == 0) else 4),
+            qkv_mr=4 if (T % 4 == 0) else 2,
+            z_mr=4 if (T % 4 == 0) else 2,
+            k4_qk_tok=4 if (T % 4 == 0) else 2,
+            k4_v_tok=8 if (T % 8 == 0) else 4,
+            k4_g_mr=4 if (T % 4 == 0) else 2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
         )
     elif T >= 64:
         return dict(
@@ -179,7 +199,20 @@ def _tile_params_v14(T: int):
             k3_ab_mr=8,
             qkv_mr=2, z_mr=2,
             k4_qk_tok=4, k4_v_tok=8, k4_g_mr=4,
-            ar_mode="dual_bfly", ar_mr=2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
+        )
+    elif T >= 48:
+        return dict(
+            m_t=32,
+            k1_y_tok=4 if (T % 4 == 0) else 2,
+            k1_q_mr=4 if (T % 4 == 0) else 2,
+            mr=2, kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,
+            k3_ab_mr=8 if (T % 8 == 0) else 4,
+            qkv_mr=2, z_mr=2,
+            k4_qk_tok=4 if (T % 4 == 0) else 2,
+            k4_v_tok=8 if (T % 8 == 0) else 4,
+            k4_g_mr=4 if (T % 4 == 0) else 2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
         )
     elif T >= 32:
         return dict(
@@ -189,7 +222,22 @@ def _tile_params_v14(T: int):
             k3_ab_mr=4,
             qkv_mr=2, z_mr=2,
             k4_qk_tok=2, k4_v_tok=4, k4_g_mr=2,
-            ar_mode="dual_bfly", ar_mr=2,
+            ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
+        )
+    elif T >= 24:
+        return dict(
+            m_t=24 if T == 24 else 16,
+            k1_y_tok=2 if (T % 2 == 0) else 1,
+            k1_q_mr=2 if (T % 2 == 0) else 1,
+            mr=2 if (T % 2 == 0) else 1,
+            kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,
+            k3_ab_mr=4 if (T % 4 == 0) else 2,
+            qkv_mr=2 if (T % 2 == 0) else 1,
+            z_mr=2 if (T % 2 == 0) else 1,
+            k4_qk_tok=2 if (T % 2 == 0) else 1,
+            k4_v_tok=4 if (T % 4 == 0) else 2,
+            k4_g_mr=2 if (T % 2 == 0) else 1,
+            ar_mode="bfly", ar_mr=1,
         )
     elif T >= 16:
         return dict(
@@ -201,14 +249,29 @@ def _tile_params_v14(T: int):
             k4_qk_tok=2, k4_v_tok=4, k4_g_mr=2,
             ar_mode="bfly", ar_mr=1,
         )
+    elif T >= 12:
+        return dict(
+            m_t=12 if T == 12 else 8,
+            k1_y_tok=2 if (T % 2 == 0) else 1,
+            k1_q_mr=2 if (T % 2 == 0) else 1,
+            mr=2 if (T % 2 == 0) else 1,
+            kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,
+            k3_ab_mr=4 if (T % 4 == 0) else 2,
+            qkv_mr=2 if (T % 2 == 0) else 1,
+            z_mr=2 if (T % 2 == 0) else 1,
+            k4_qk_tok=2 if (T % 2 == 0) else 1,
+            k4_v_tok=4 if (T % 4 == 0) else 2,
+            k4_g_mr=2 if (T % 2 == 0) else 1,
+            ar_mode="bfly", ar_mr=1,
+        )
     else:
         return dict(
             m_t=8,
             k1_y_tok=1, k1_q_mr=1,
             mr=1, kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,
-            k3_ab_mr=2,
+            k3_ab_mr=2 if (T % 2 == 0) else 1,
             qkv_mr=1, z_mr=1,
-            k4_qk_tok=1, k4_v_tok=2, k4_g_mr=1,
+            k4_qk_tok=1, k4_v_tok=2 if (T % 2 == 0) else 1, k4_g_mr=1,
             ar_mode="bfly", ar_mr=1,
         )
 

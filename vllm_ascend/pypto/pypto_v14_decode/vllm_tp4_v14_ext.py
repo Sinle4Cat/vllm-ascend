@@ -1223,8 +1223,12 @@ class PyptoTP4V14Extension:
         top_km = _bucket_kmode(max_T_all)
         if max_T_all >= 256:
             auto_ws_mb = 420 if top_km == "3k" else 400
+        elif max_T_all >= 192:
+            auto_ws_mb = 320 if top_km == "3k" else 304
         elif max_T_all >= 128:
             auto_ws_mb = 216 if top_km == "3k" else 200
+        elif max_T_all >= 96:
+            auto_ws_mb = 168 if top_km == "3k" else 160
         elif max_T_all >= 64:
             auto_ws_mb = 112 if top_km == "3k" else 104
         else:

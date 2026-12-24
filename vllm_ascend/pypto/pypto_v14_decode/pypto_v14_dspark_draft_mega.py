@@ -97,12 +97,13 @@ def _pick_divisor(dim: int, candidates: tuple[int, ...], fallback: int) -> int:
 def _dspark_tile_params(T: int, H: int, I_tp: int, q_size: int, kv_size: int) -> dict[str, Any]:
     """Ascend 910B4 (20 AIC / 40 AIV, 192KB UB, 512KB L1) BF16 tile parameters for DSpark buckets."""
     # M tile for BF16 Cube (L0C <= 64*256*4B = 64KB <= 128KB)
+    ar_dual_ok = (T % 2 == 0)
     if T >= 64:
         m_t = 64
-        ar_mode = "dual_bfly"
+        ar_mode = "dual_bfly" if ar_dual_ok else "bfly"
     elif T >= 32:
         m_t = 32
-        ar_mode = "dual_bfly"
+        ar_mode = "dual_bfly" if ar_dual_ok else "bfly"
     elif T >= 16:
         m_t = 16
         ar_mode = "bfly"

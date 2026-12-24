@@ -2,7 +2,7 @@
 
 Zero-invasion, opt-in integration of the Ascend 910B PyPTO v7 full-model runtime
 (`PyPtoPrefillMegaEngine` + `PyPTO V14-2K SHMEM Decode` + Mechanism 1 Ascend C operators)
-for `Qwen3.8-27B-W8A8` (`TP=4`, `DSpark K=7`) and `Qwen3.5` hybrid GDN/Full-Attention models.
+for `Qwen3.8-27B-W8A8` (`TP=4`, `DSpark K=7` and `DSpark K=5`) and `Qwen3.5` hybrid GDN/Full-Attention models.
 
 ## 1. Build Companion Operator Runtime (`sinle4cat/xllm_ops` `pypto` branch)
 
@@ -24,6 +24,8 @@ when `0` / unset) or explicitly via `--worker-cls vllm_ascend.pypto.worker.GdnPy
 export GDN_PYPTO_RUNTIME_DIR=/path/to/xllm_ops/xllm_ops/gdn_pypto_runtime
 export VLLM_ASCEND_ENABLE_PYPTO=1
 bash examples/pypto/serve_qwen38_27b_tp4_dspark7_v7.sh
+# Or for DSpark K=5 (Q=6, StaticS=6 + V14-2K T=6/24/48):
+bash examples/pypto/serve_qwen38_27b_tp4_dspark5_v7.sh
 ```
 
 ### Key Runtime Environment Variables
@@ -51,3 +53,17 @@ bash examples/pypto/serve_qwen38_27b_tp4_dspark7_v7.sh
 | `8k8k_c8` | Output Throughput | 587.73 tok/s | 635.70 tok/s | **782.64 tok/s** | **+33.2%** |
 | `2k2k_c32` | TPOT / Throughput | 22.12 ms / 1240.7 tok/s | 19.62 ms / 1407.0 tok/s | **19.52 ms / 1378.9 tok/s** | **-11.8% / +11.1%** |
 | `gsm8k_32` (`C=16`) | Accuracy / Throughput | — | 96.88% / 732.1 tok/s | **96.88% / 783.1 tok/s** | 0 errors / 0 sticky |
+
+## 4. Verified 4× Ascend 910B4 (32GB) Performance (`Qwen3.8-27B-W8A8`, TP=4, DSpark-5, KV=16.40 GiB)
+
+| Scenario | Metric | Official v0.30.0 (`K=5`) | **PyPTO `v7` (`K=5`)** | vs Official |
+| :--- | :--- | ---: | ---: | ---: |
+| `20k300_c1` | TTFT / TPOT (ms) | 2972.76 / 17.14 | **1799.52 / 10.93** | **-39.5% / -36.2%** |
+| `20k300_c1` | Output Throughput | 37.04 tok/s | **59.17 tok/s** | **+59.7%** |
+| `20k300_c4` | TTFT / TPOT (ms) | 5321.66 / 44.39 | **3392.99 / 28.94** | **-36.2% / -34.8%** |
+| `20k300_c4` | Output Throughput | 63.75 tok/s | **97.24 tok/s** | **+52.5%** |
+| `8k8k_c8` | TTFT / TPOT (ms) | 3330.63 / 14.31 | **1966.79 / 11.37** | **-40.9% / -20.5%** |
+| `8k8k_c8` | Output Throughput | 510.21 tok/s | **628.74 tok/s** | **+23.2%** |
+| `2k2k_c32` | TTFT / TPOT (ms) | 3056.14 / 24.97 | **2070.32 / 20.03** | **-32.3% / -19.8%** |
+| `2k2k_c32` | Output Throughput | 1045.09 tok/s | **1400.16 tok/s** | **+34.0%** |
+| `gsm8k_32` (`C=16`) | Accuracy / Throughput | 93.75% (30/32) / 608.2 tok/s | **96.88% (31/32) / 700.1 tok/s** | **+3.13pp / +15.1%** |
