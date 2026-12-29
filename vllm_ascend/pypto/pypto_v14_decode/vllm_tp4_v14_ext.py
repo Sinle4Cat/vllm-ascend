@@ -481,6 +481,64 @@ def _env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "no", "off")
 
 
+# All 10 patched PyPTO runtime optimization flags (mem-reuse + TPOT/AICPU scheduling).
+# Must be defaulted BEFORE `import pypto` so `libtile_fwk` reads them on first init/launch.
+_DEFAULT_PYPTO_RT_ENV: tuple[tuple[str, str], ...] = (
+    # Memory reuse & HBM trimming (-1.5 to -2.5 GiB HBM per card)
+    ("PYPTO_SHARED_RING_BUFFER", "1"),
+    ("PYPTO_TRIM_EMBEDDED_CF_CACHE", "1"),
+    ("PYPTO_FREE_ON_DESTROY", "1"),
+    # TPOT & AICPU scheduling (-16 to -26 ms/step on V14-2K across 63 mega-launches)
+    ("PYPTO_SHMEM_HOST_ARENA", "1"),
+    ("PYPTO_FAST_CTRL_ENTRY", "1"),
+    ("PYPTO_EARLY_STOP_BEFORE_RESTORE", "1"),
+    ("PYPTO_FAST_SCHE_ALLOC", "1"),
+    ("PYPTO_SKIP_RESERVED_CPU_CALL", "1"),
+    ("PYPTO_SKIP_RING_EVENTS", "1"),
+    ("PYPTO_LAUNCH_EARLY_MODE", "1"),
+)
+
+
+def apply_default_pypto_runtime_env() -> dict[str, str]:
+    """Auto-default all 10 patched PyPTO runtime optimization env vars via setdefault.
+
+    Preserves any explicit caller override (e.g. `PYPTO_LAUNCH_EARLY_MODE=0`),
+    while preventing silent +16~26 ms/step TPOT & +2 GiB HBM regressions when omitted.
+    """
+    active: dict[str, str] = {}
+    for k, v in _DEFAULT_PYPTO_RT_ENV:
+        active[k] = os.environ.setdefault(k, v)
+    return active
+
+
+def _detect_patched_pypto_runtime(pypto_mod) -> tuple[bool, str, str]:
+    """Return (has_tpot_memreuse_patch, pypto_file, pypto_version) by inspecting loaded pypto libs."""
+    pypto_file = str(getattr(pypto_mod, "__file__", "unknown"))
+    pypto_ver = str(getattr(pypto_mod, "__version__", "unknown"))
+    has_patch = False
+    try:
+        lib_dir = os.path.join(os.path.dirname(os.path.abspath(pypto_file)), "lib")
+        if os.path.isdir(lib_dir):
+            for root, _dirs, files in os.walk(lib_dir):
+                for fn in files:
+                    if ".so" not in fn:
+                        continue
+                    fp = os.path.join(root, fn)
+                    try:
+                        with open(fp, "rb") as f:
+                            blob = f.read()
+                        if b"PYPTO_LAUNCH_EARLY_MODE" in blob and b"PYPTO_SHARED_RING_BUFFER" in blob:
+                            has_patch = True
+                            break
+                    except OSError:
+                        continue
+                if has_patch:
+                    break
+    except Exception:
+        pass
+    return has_patch, pypto_file, pypto_ver
+
+
 def _probe_m1_ext():
     """Return the already-initialized Mechanism 1 `_gdn_pypto_ext` module if available, else None.
 
@@ -819,12 +877,34 @@ class PyptoTP4V14Extension:
                 torch.npu.empty_cache()
                 unwrapped_target = True
 
+        # Auto-default all 10 patched PyPTO runtime optimization env vars BEFORE importing pypto!
+        pypto_rt_flags = apply_default_pypto_runtime_env()
+
         # Set per-rank PyPTO device ID and output dir BEFORE importing pypto (zero compile collisions!)
         os.environ["TILE_FWK_DEVICE_ID"] = str(dev_idx)
         pypto_out_dir = f"/tmp/pypto_v14_tp4_r{rank}_{os.getpid()}"
         os.makedirs(pypto_out_dir, exist_ok=True)
         os.environ["TILE_FWK_OUTPUT_DIR"] = pypto_out_dir
         torch.npu.config.allow_internal_format = True
+
+        import pypto as _pypto_mod
+
+        pypto_rt_patched, pypto_file, pypto_version = _detect_patched_pypto_runtime(_pypto_mod)
+        if rank == 0:
+            flags_summary = " ".join(f"{k}={v}" for k, v in pypto_rt_flags.items())
+            print(
+                f"[V14 PYPTO_RT] file={pypto_file} version={pypto_version} "
+                f"tpot_memreuse_patch={pypto_rt_patched} | {flags_summary}",
+                flush=True,
+            )
+            if not pypto_rt_patched:
+                print(
+                    "[V14 PYPTO_RT WARNING] Stock unpatched pypto detected (missing PYPTO_LAUNCH_EARLY_MODE / "
+                    "PYPTO_SHARED_RING_BUFFER in libtile_fwk)! V14-2K decode will incur +16~26 ms/step TPOT "
+                    "and +1.5~2.5 GiB HBM overhead. Prepend your patched `pypto_pkg` (0.3.1) directory to "
+                    "PYTHONPATH before launching vLLM.",
+                    flush=True,
+                )
 
         from .pypto_v14_tp4_dspark_mega import (
             build_gdn2gdn_mega_v14,
@@ -1186,6 +1266,13 @@ class PyptoTP4V14Extension:
         out_pad_buf = torch.zeros((pad_max_T, 5120), dtype=torch.bfloat16, device=dev)
         aux_pad_bufs = [torch.zeros((pad_max_T, 5120), dtype=torch.bfloat16, device=dev) for _ in aux_layers]
 
+        mamba_cache_mode = (
+            getattr(mr.vllm_config.cache_config, "mamba_cache_mode", "none")
+            if (mr is not None and hasattr(mr, "vllm_config") and hasattr(mr.vllm_config, "cache_config"))
+            else "none"
+        )
+        is_align_mode = (mamba_cache_mode == "align")
+
         can_prep_graph = (
             bool(use_prep_graph)
             and bool(use_npugraph)
@@ -1204,17 +1291,84 @@ class PyptoTP4V14Extension:
         mr_slot0_gpu = mr.input_batch.block_table[0].slot_mapping.gpu if can_prep_graph else None
         mr_bt0_gpu = mr.input_batch.block_table[0].get_device_tensor() if can_prep_graph else None
         mr_na_gpu = mr.num_accepted_tokens.gpu if can_prep_graph else None
+        _mr_sl_raw = getattr(mr, "seq_lens", None) if mr is not None else None
+        mr_seq_lens_gpu = getattr(_mr_sl_raw, "gpu", _mr_sl_raw)
         mr_gdn_bts_gpu = (
             [mr.input_batch.block_table[kv_gid].get_device_tensor() for kv_gid in gdn_group_kv_gids]
-            if can_prep_graph else []
+            if (mr is not None and hasattr(mr, "input_batch") and hasattr(mr.input_batch, "block_table")
+                and all(kv_gid >= 0 for kv_gid in gdn_group_kv_gids))
+            else []
         )
         mr_ids_ptr = mr_ids_gpu.data_ptr() if can_prep_graph else 0
         mr_pos_ptr = mr_pos_row0.data_ptr() if can_prep_graph else 0
         mr_slot0_ptr = mr_slot0_gpu.data_ptr() if can_prep_graph else 0
         mr_bt0_ptr = mr_bt0_gpu.data_ptr() if can_prep_graph else 0
         mr_na_ptr = mr_na_gpu.data_ptr() if can_prep_graph else 0
+        mr_seq_lens_ptr = mr_seq_lens_gpu.data_ptr() if isinstance(mr_seq_lens_gpu, torch.Tensor) else 0
         mr_gdn_bt_ptrs = tuple(t.data_ptr() for t in mr_gdn_bts_gpu)
         bt0_copy_cols = min(int(mr_bt0_gpu.shape[1]), max_blks_cap) if can_prep_graph else 0
+
+        # Resolve `mamba_cache_mode == "align"` (`--enable-prefix-caching`) per-group MambaSpec parameters
+        align_mode_supported = False
+        gdn_mamba_block_sizes: tuple[int, ...] = ()
+        gdn_bt_cols: tuple[int, ...] = ()
+        align_max_seq_supported = 0
+        align_offsets_i32 = None
+        align_uniform_spec = False
+        if (
+            is_align_mode
+            and kv_cfg is not None
+            and getattr(kv_cfg, "kv_cache_groups", None)
+            and isinstance(mr_seq_lens_gpu, torch.Tensor)
+            and len(mr_gdn_bts_gpu) == n_gdn_groups
+            and all(kv_gid >= 0 for kv_gid in gdn_group_kv_gids)
+        ):
+            try:
+                bs_list = []
+                sb_list = []
+                cols_list = []
+                for gid_i, kv_gid in enumerate(gdn_group_kv_gids):
+                    kspec = kv_cfg.kv_cache_groups[kv_gid].kv_cache_spec
+                    if hasattr(kspec, "first_spec"):
+                        kspec = kspec.first_spec
+                    bs_g = int(getattr(kspec, "block_size", 0))
+                    sb_g = int(getattr(kspec, "num_speculative_blocks", -1))
+                    cols_g = int(mr_gdn_bts_gpu[gid_i].shape[1])
+                    bs_list.append(bs_g)
+                    sb_list.append(sb_g)
+                    cols_list.append(cols_g)
+                if (
+                    all(bs_g > 0 for bs_g in bs_list)
+                    and all((1 + sb_g) >= Q for sb_g in sb_list)
+                    and all(cols_g >= Q for cols_g in cols_list)
+                    and int(mr_seq_lens_gpu.shape[0]) >= max_B
+                ):
+                    gdn_mamba_block_sizes = tuple(bs_list)
+                    gdn_bt_cols = tuple(cols_list)
+                    align_max_seq_supported = min(
+                        (cols_g - Q + 1) * bs_g for cols_g, bs_g in zip(gdn_bt_cols, gdn_mamba_block_sizes)
+                    )
+                    align_offsets_i32 = torch.arange(Q, dtype=torch.int32, device=dev)
+                    align_uniform_spec = (len(set(gdn_mamba_block_sizes)) == 1 and len(set(gdn_bt_cols)) == 1)
+                    align_mode_supported = True
+                elif rank == 0:
+                    print(
+                        f"[V14 ALIGN] align probe rejected: bs={bs_list} sb={sb_list} cols={cols_list} "
+                        f"sl_shape={tuple(mr_seq_lens_gpu.shape)} Q={Q} max_B={max_B}",
+                        flush=True,
+                    )
+            except Exception as ex:
+                if rank == 0:
+                    print(f"[V14 ALIGN] align-mode probe failed (falling back to native build_am): {ex}", flush=True)
+        elif is_align_mode and rank == 0:
+            print(
+                f"[V14 ALIGN] align pre-check failed: kv_cfg={kv_cfg is not None} "
+                f"sl_type={type(mr_seq_lens_gpu).__name__} n_bts={len(mr_gdn_bts_gpu)}/{n_gdn_groups} "
+                f"gids={gdn_group_kv_gids}",
+                flush=True,
+            )
+        if is_align_mode and not align_mode_supported:
+            can_prep_graph = False
 
         # 3. Compile & capture per-B V14 Ultra-Mega SHMEM bundles (largest B first -> single shared workspace)!
         # Pre-size shared workspace once before compiling any bucket to prevent cross-kernel workspace reallocation
@@ -2010,6 +2164,7 @@ class PyptoTP4V14Extension:
                     and int(mr_slot0_gpu.shape[0]) >= T
                     and int(mr_na_gpu.shape[0]) >= B
                     and int(mr_bt0_gpu.shape[0]) >= B
+                    and ((not is_align_mode) or (mr_seq_lens_gpu is not None and int(mr_seq_lens_gpu.shape[0]) >= B))
                     and all(int(t.shape[0]) >= B and int(t.shape[1]) >= Q for t in mr_gdn_bts_gpu)
                 ):
                     sav_ids = mr_ids_gpu[:T].clone()
@@ -2018,6 +2173,7 @@ class PyptoTP4V14Extension:
                     sav_na = mr_na_gpu[:B].clone()
                     sav_bt0 = mr_bt0_gpu[:B, :bt0_copy_cols].clone()
                     sav_gbts = [t[:B, :Q].clone() for t in mr_gdn_bts_gpu]
+                    sav_sl = mr_seq_lens_gpu[:B].clone() if is_align_mode else None
                     try:
                         mr_ids_gpu[:T].zero_()
                         mr_pos_row0[:T].zero_()
@@ -2026,6 +2182,8 @@ class PyptoTP4V14Extension:
                         mr_bt0_gpu[:B, :bt0_copy_cols].zero_()
                         for t in mr_gdn_bts_gpu:
                             t[:B, :Q].zero_()
+                        if is_align_mode:
+                            mr_seq_lens_gpu[:B].fill_(Q)
                         torch.npu.synchronize()
                         dist.barrier(group=tp_dev_grp)
 
@@ -2041,10 +2199,35 @@ class PyptoTP4V14Extension:
                                 torch.index_select(sin_tbl, 0, p_i64, out=sin_2d[:_ta])
                                 slot_buf[:_ta].copy_(mr_slot0_gpu[:_ta])
                                 na_buf[:_ba].copy_(mr_na_gpu[:_ba])
-                                for gid in range(n_gdn_groups):
-                                    st_2d = mr_gdn_bts_gpu[gid][:_ba, :Q]
-                                    csi_bufs[gid][:_ba].copy_(st_2d[:, 0])
-                                    ssi_bufs[gid][:_ta].copy_(st_2d.reshape(-1))
+                                if is_align_mode:
+                                    sl_ba = mr_seq_lens_gpu[:_ba]
+                                    if align_uniform_spec:
+                                        s_idx = torch.div(
+                                            sl_ba - 1, gdn_mamba_block_sizes[0], rounding_mode="floor"
+                                        ).clamp(min=0)
+                                        g_idx = (s_idx.unsqueeze(1) + align_offsets_i32).to(torch.int64).clamp(
+                                            max=gdn_bt_cols[0] - 1
+                                        )
+                                        for gid in range(n_gdn_groups):
+                                            st_2d = torch.gather(mr_gdn_bts_gpu[gid][:_ba], 1, g_idx)
+                                            csi_bufs[gid][:_ba].copy_(st_2d[:, 0])
+                                            ssi_bufs[gid][:_ta].copy_(st_2d.reshape(-1))
+                                    else:
+                                        for gid in range(n_gdn_groups):
+                                            s_idx = torch.div(
+                                                sl_ba - 1, gdn_mamba_block_sizes[gid], rounding_mode="floor"
+                                            ).clamp(min=0)
+                                            g_idx = (s_idx.unsqueeze(1) + align_offsets_i32).to(torch.int64).clamp(
+                                                max=gdn_bt_cols[gid] - 1
+                                            )
+                                            st_2d = torch.gather(mr_gdn_bts_gpu[gid][:_ba], 1, g_idx)
+                                            csi_bufs[gid][:_ba].copy_(st_2d[:, 0])
+                                            ssi_bufs[gid][:_ta].copy_(st_2d.reshape(-1))
+                                else:
+                                    for gid in range(n_gdn_groups):
+                                        st_2d = mr_gdn_bts_gpu[gid][:_ba, :Q]
+                                        csi_bufs[gid][:_ba].copy_(st_2d[:, 0])
+                                        ssi_bufs[gid][:_ta].copy_(st_2d.reshape(-1))
                                 bt_buf[:_ba, :bt0_copy_cols].copy_(mr_bt0_gpu[:_ba, :bt0_copy_cols])
                                 if _ba < B:
                                     h0_buf[_ta:].zero_()
@@ -2088,6 +2271,8 @@ class PyptoTP4V14Extension:
                         mr_bt0_gpu[:B, :bt0_copy_cols].copy_(sav_bt0)
                         for t, sv in zip(mr_gdn_bts_gpu, sav_gbts):
                             t[:B, :Q].copy_(sv)
+                        if is_align_mode and sav_sl is not None:
+                            mr_seq_lens_gpu[:B].copy_(sav_sl)
                         torch.npu.synchronize()
                         dist.barrier(group=tp_dev_grp)
 
@@ -2231,15 +2416,15 @@ class PyptoTP4V14Extension:
             mr._calc_spec_decode_metadata = _fast_calc_spec_decode_metadata
             fast_spec_meta_hooked = True
 
-        # 4B. Full `_build_attention_metadata` Fast-Path (keeps kv0 FA+Drafter 100% native!)
-        mamba_cache_mode = (
-            getattr(mr.vllm_config.cache_config, "mamba_cache_mode", "none")
-            if (mr is not None and hasattr(mr, "vllm_config") and hasattr(mr.vllm_config, "cache_config"))
-            else "none"
-        )
+        # 4B. Full `_build_attention_metadata` Fast-Path (keeps kv0 FA+Drafter 100% native; supports none/all/align!)
         fast_build_am_hooked = False
         fast_gdn_builders_hooked = 0
-        if fast_gdn_metadata and mr is not None and hasattr(mr, "attn_groups") and mamba_cache_mode in ("all", "none"):
+        if (
+            fast_gdn_metadata
+            and mr is not None
+            and hasattr(mr, "attn_groups")
+            and (mamba_cache_mode in ("all", "none") or (is_align_mode and align_mode_supported))
+        ):
             kv_groups_cfg = mr.kv_cache_config.kv_cache_groups
             fa_builder0 = mr.attn_groups[0][0].get_metadata_builder(0) if len(mr.attn_groups) >= 1 and len(mr.attn_groups[0]) == 1 else None
             fa_lns0 = tuple(mr.attn_groups[0][0].layer_names) if fa_builder0 is not None else ()
@@ -2322,7 +2507,11 @@ class PyptoTP4V14Extension:
                                     opt_sl_np = mr.optimistic_seq_lens_cpu.numpy()[:num_reqs]
                                     max_sl = int(opt_sl_np.max())
                                     min_sl = int(opt_sl_np.min())
-                                    if min_sl >= Q and max_sl <= ext._pypto_max_seq:
+                                    if (
+                                        min_sl >= Q
+                                        and max_sl <= ext._pypto_max_seq
+                                        and ((not is_align_mode) or max_sl <= align_max_seq_supported)
+                                    ):
                                         nt_pad = num_tokens_padded or num_tokens
                                         nr_pad = num_reqs_padded or num_reqs
                                         bt0_obj = mr.input_batch.block_table[0]
@@ -2394,6 +2583,7 @@ class PyptoTP4V14Extension:
                                                 actual_seq_lengths=None,
                                             )
                                             md._v14_fast = True
+                                            md._v14_align_raw_bt = is_align_mode
                                             for ln in gdn_lns:
                                                 attn_meta[ln] = md
                                         ext._pypto_fast_gdn_meta_hits += 1
@@ -3399,32 +3589,95 @@ class PyptoTP4V14Extension:
                         and m_fa.slot_mapping.data_ptr() == mr_slot0_ptr
                         and m_fa.block_tables.data_ptr() == mr_bt0_ptr
                         and spec_meta0.spec_causal_conv1d.num_accepted_tokens.data_ptr() == mr_na_ptr
+                        and ((not is_align_mode) or (mr.seq_lens.data_ptr() == mr_seq_lens_ptr))
                     ):
                         gdn_ptrs_ok = True
                         for gid in range(ext._pypto_n_gdn_groups):
-                            if am[ext._pypto_gdn_group_rep_names[gid]].spec_state_indices_tensor.data_ptr() != mr_gdn_bt_ptrs[gid]:
+                            mg_pg = am[ext._pypto_gdn_group_rep_names[gid]]
+                            if is_align_mode:
+                                if (
+                                    (not getattr(mg_pg, "_v14_align_raw_bt", False))
+                                    or mg_pg.spec_state_indices_tensor.data_ptr() != mr_gdn_bt_ptrs[gid]
+                                ):
+                                    gdn_ptrs_ok = False
+                                    break
+                            elif mg_pg.spec_state_indices_tensor.data_ptr() != mr_gdn_bt_ptrs[gid]:
                                 gdn_ptrs_ok = False
                                 break
                         if gdn_ptrs_ok:
                             pg.replay()
                             bun["last_B_act"] = B_act
                             ext._pypto_prep_graph_hits += 1
+                            if ext._pypto_prep_graph_hits == 1 and ext._pypto_rank == 0:
+                                print(
+                                    f"[V14 PREP_GRAPH] first 1-replay prep_graph hit active "
+                                    f"(B_act={B_act}, B_cap={B_cap}, mamba_cache_mode={mamba_cache_mode})",
+                                    flush=True,
+                                )
                             used_pg = True
 
                     gdn_snaps = None
+                    align_idx_exact = None
                     if not used_pg:
                         if inputs_embeds is not None:
                             h0 = inputs_embeds[:T_act]
                         else:
                             h0 = mod.embed_input_ids(input_ids[:T_act])
 
-                        if do_verify:
-                            gdn_snaps = []
-                            grp_slots = []
+                        # Resolve per-group [B_act, Q] state indices (supports both pre-gathered & align raw_bt)
+                        resolved_st_2ds = []
+                        if is_align_mode and align_mode_supported:
+                            sl_ba_e = mr.seq_lens[:B_act]
+                            g_idx_u = None
+                            if align_uniform_spec:
+                                s_idx_u = torch.div(
+                                    sl_ba_e - 1, gdn_mamba_block_sizes[0], rounding_mode="floor"
+                                ).clamp(min=0)
+                                g_idx_u = (s_idx_u.unsqueeze(1) + align_offsets_i32).to(torch.int64).clamp(
+                                    max=gdn_bt_cols[0] - 1
+                                )
+                            align_all_match = True
                             for gid in range(ext._pypto_n_gdn_groups):
                                 mg = am[ext._pypto_gdn_group_rep_names[gid]]
-                                si_1d = mg.spec_state_indices_tensor[:B_act, :Q].reshape(-1).to(torch.int64)
-                                grp_slots.append(si_1d)
+                                if getattr(mg, "_v14_align_raw_bt", False):
+                                    g_idx_g = (
+                                        g_idx_u
+                                        if g_idx_u is not None
+                                        else (
+                                            torch.div(
+                                                sl_ba_e - 1, gdn_mamba_block_sizes[gid], rounding_mode="floor"
+                                            ).clamp(min=0).unsqueeze(1)
+                                            + align_offsets_i32
+                                        ).to(torch.int64).clamp(max=gdn_bt_cols[gid] - 1)
+                                    )
+                                    st_2d = torch.gather(mr_gdn_bts_gpu[gid][:B_act], 1, g_idx_g)
+                                else:
+                                    st_2d = mg.spec_state_indices_tensor[:B_act, :Q]
+                                    if do_verify:
+                                        g_idx_g = (
+                                            g_idx_u
+                                            if g_idx_u is not None
+                                            else (
+                                                torch.div(
+                                                    sl_ba_e - 1, gdn_mamba_block_sizes[gid], rounding_mode="floor"
+                                                ).clamp(min=0).unsqueeze(1)
+                                                + align_offsets_i32
+                                            ).to(torch.int64).clamp(max=gdn_bt_cols[gid] - 1)
+                                        )
+                                        st_2d_ref = torch.gather(mr_gdn_bts_gpu[gid][:B_act], 1, g_idx_g)
+                                        if not bool(torch.equal(st_2d_ref, st_2d)):
+                                            align_all_match = False
+                                resolved_st_2ds.append(st_2d)
+                            if do_verify:
+                                align_idx_exact = align_all_match
+                        else:
+                            for gid in range(ext._pypto_n_gdn_groups):
+                                mg = am[ext._pypto_gdn_group_rep_names[gid]]
+                                resolved_st_2ds.append(mg.spec_state_indices_tensor[:B_act, :Q])
+
+                        if do_verify:
+                            gdn_snaps = []
+                            grp_slots = [st_2d.reshape(-1).to(torch.int64) for st_2d in resolved_st_2ds]
                             for gi in range(48):
                                 si_1d = grp_slots[ext._pypto_gdn_layer_gids[gi]]
                                 g_kv = ext._pypto_gdn_kv_caches[gi]
@@ -3438,8 +3691,7 @@ class PyptoTP4V14Extension:
 
                         bun["na_buf"][:B_act].copy_(spec_meta0.spec_causal_conv1d.num_accepted_tokens[:B_act])
                         for gid in range(ext._pypto_n_gdn_groups):
-                            mg = am[ext._pypto_gdn_group_rep_names[gid]]
-                            st_2d = mg.spec_state_indices_tensor[:B_act, :Q]
+                            st_2d = resolved_st_2ds[gid]
                             bun["csi_bufs"][gid][:B_act].copy_(st_2d[:, 0])
                             bun["ssi_bufs"][gid][:T_act].copy_(st_2d.reshape(-1))
 
@@ -3567,6 +3819,8 @@ class PyptoTP4V14Extension:
                             "B_cap": B_cap,
                             "T": T_act,
                             "seqs": seq_lens_cur,
+                            "mamba_cache_mode": mamba_cache_mode,
+                            "align_idx_exact": align_idx_exact,
                             "cos_min": round(min(row_cos), 6),
                             "cos_mean": round(sum(row_cos) / len(row_cos), 6),
                             "aux_cos_mins": aux_cos_mins,
@@ -3957,6 +4211,12 @@ class PyptoTP4V14Extension:
             "fa_direct_kv": bool(fa_direct_kv),
             "n_gdn_groups": n_gdn_groups,
             "mamba_cache_mode": mamba_cache_mode,
+            "align_mode_supported": bool(align_mode_supported),
+            "align_max_seq_supported": int(align_max_seq_supported),
+            "pypto_file": pypto_file,
+            "pypto_version": pypto_version,
+            "pypto_rt_patched": bool(pypto_rt_patched),
+            "pypto_rt_flags": dict(pypto_rt_flags),
             "sched_mode": sched_mode,
             "stitch_max": stitch_max,
             "shared_ws_mb": round(get_shared_ws_bytes(dev_idx) / 1024**2, 2),

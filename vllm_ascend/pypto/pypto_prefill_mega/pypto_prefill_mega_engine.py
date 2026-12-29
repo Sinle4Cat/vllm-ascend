@@ -43,7 +43,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 logger = init_logger(__name__)
 
 _PREFILL_MEGA_MIN_TOKENS = int(os.getenv("GDN_PYPTO_PREFILL_MEGA_MIN_TOKENS", "64"))
-_PREFILL_MEGA_MIXED_MIN_TOKENS = int(os.getenv("GDN_PYPTO_PREFILL_MEGA_MIXED_MIN_TOKENS", "256"))
+_PREFILL_MEGA_MIXED_MIN_TOKENS = int(os.getenv("GDN_PYPTO_PREFILL_MEGA_MIXED_MIN_TOKENS", "64"))
 _PREFILL_MEGA_ENABLE_MIXED = os.getenv("GDN_PYPTO_PREFILL_MEGA_ENABLE_MIXED", "1").strip().lower() not in (
     "0",
     "false",

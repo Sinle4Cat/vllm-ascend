@@ -142,6 +142,20 @@ _V14_ENABLE_MIXED = _env_flag("GDN_PYPTO_V14_MIXED", _env_flag("PYPTO_V14_MIXED"
 _V14_MIXED_MAX_T = int(os.getenv("GDN_PYPTO_V14_MIXED_MAX_T", os.getenv("PYPTO_V14_MIXED_MAX_T", "128")))
 
 if _ENABLE_V14_DECODE:
+    # Auto-default all 10 patched PyPTO runtime optimization env vars BEFORE any `import pypto`
+    for _pypto_k in (
+        "PYPTO_SHARED_RING_BUFFER",
+        "PYPTO_TRIM_EMBEDDED_CF_CACHE",
+        "PYPTO_FREE_ON_DESTROY",
+        "PYPTO_SHMEM_HOST_ARENA",
+        "PYPTO_FAST_CTRL_ENTRY",
+        "PYPTO_EARLY_STOP_BEFORE_RESTORE",
+        "PYPTO_FAST_SCHE_ALLOC",
+        "PYPTO_SKIP_RESERVED_CPU_CALL",
+        "PYPTO_SKIP_RING_EVENTS",
+        "PYPTO_LAUNCH_EARLY_MODE",
+    ):
+        os.environ.setdefault(_pypto_k, "1")
     try:
         from vllm_ascend.pypto.pypto_v14_decode import PyptoTP4V14Extension as _V14DecodeMixin
     except ImportError:
@@ -159,6 +173,7 @@ _STATS: dict[str, int] = {
     "decode_megagdn": 0,
     "mtp_megagdn": 0,
     "mixed_megagdn": 0,
+    "mixed_megagdn_zerocopy": 0,
     "fallback_native": 0,
     "profile_skip": 0,
     "quant_matmul_m1": 0,
@@ -193,6 +208,7 @@ _ORIG_RMSNORM_FORWARD = None
 _ORIG_QWEN3_NEXT_ATTN_FORWARD = None
 _ORIG_QWEN3_5_CAUSAL_FORWARD = None
 _ORIG_QWEN3_5_COND_FORWARD = None
+_ORIG_GDN_META_BUILD = None
 _PREFILL_MEGA_ENGINE = None
 _PATCH_INSTALLED = False
 
@@ -1317,7 +1333,11 @@ def _run_prefill(
     checkpoint_stride = conv_scratch.shape[1] - 2
     assert checkpoint_stride >= 1
     if checkpoint_stride > 1:
-        ssm_work = ssm_scratch.new_zeros((num_seqs * checkpoint_stride, *ssm_scratch.shape[1:]))
+        ssm_work = torch.empty(
+            (num_seqs * checkpoint_stride, *ssm_scratch.shape[1:]),
+            dtype=ssm_scratch.dtype,
+            device=ssm_scratch.device,
+        )
         ssm_work[::checkpoint_stride].copy_(ssm_scratch)
         ssm_write_indices = (scratch_write_indices * checkpoint_stride).contiguous()
         ssm_read_indices = torch.where(
@@ -2063,58 +2083,125 @@ def _patched_forward_core(
         if spec_ok and ns_ok:
             wait_for_kv_layer_from_connector(self.prefix)
             record_attention_compute_start()
+            sp_slice = getattr(layer_meta, "_pypto_sp_slice", None)
+            ns_slice = getattr(layer_meta, "_pypto_ns_slice", None)
             if has_spec:
-                sp_idx = spec_tok_idx if spec_tok_idx.dtype == torch.int64 else spec_tok_idx.to(torch.int64)
-                qkv_sp = mixed_qkv.index_select(0, sp_idx)
-                b_sp = b.index_select(0, sp_idx)
-                a_sp = a.index_select(0, sp_idx)
-                z_sp = z.index_select(0, sp_idx)
-                out_sp = torch.empty_like(z_sp)
-                _run_mtp_decode(
-                    self,
-                    qkv_sp,
-                    b_sp,
-                    a_sp,
-                    z_sp,
-                    spec_indices,
-                    spec_meta.spec_causal_conv1d.num_accepted_tokens,
-                    conv_state,
-                    ssm_state,
-                    out_sp,
-                )
-                core_attn_out.index_copy_(0, sp_idx, out_sp)
+                n_sp = int(spec_tok_idx.numel())
+                if (
+                    sp_slice is not None
+                    and sp_slice[1] - sp_slice[0] == n_sp
+                    and 0 <= sp_slice[0]
+                    and sp_slice[1] <= num_actual_tokens
+                ):
+                    sp_s, sp_e = sp_slice
+                    _run_mtp_decode(
+                        self,
+                        mixed_qkv[sp_s:sp_e],
+                        b[sp_s:sp_e],
+                        a[sp_s:sp_e],
+                        z[sp_s:sp_e],
+                        spec_indices,
+                        spec_meta.spec_causal_conv1d.num_accepted_tokens,
+                        conv_state,
+                        ssm_state,
+                        core_attn_out[sp_s:sp_e],
+                    )
+                else:
+                    sp_idx = spec_tok_idx if spec_tok_idx.dtype == torch.int64 else spec_tok_idx.to(torch.int64)
+                    qkv_sp = mixed_qkv.index_select(0, sp_idx)
+                    b_sp = b.index_select(0, sp_idx)
+                    a_sp = a.index_select(0, sp_idx)
+                    z_sp = z.index_select(0, sp_idx)
+                    out_sp = torch.empty_like(z_sp)
+                    _run_mtp_decode(
+                        self,
+                        qkv_sp,
+                        b_sp,
+                        a_sp,
+                        z_sp,
+                        spec_indices,
+                        spec_meta.spec_causal_conv1d.num_accepted_tokens,
+                        conv_state,
+                        ssm_state,
+                        out_sp,
+                    )
+                    core_attn_out.index_copy_(0, sp_idx, out_sp)
 
-            ns_idx = ns_tok_idx if ns_tok_idx.dtype == torch.int64 else ns_tok_idx.to(torch.int64)
-            qkv_ns = mixed_qkv.index_select(0, ns_idx)
-            b_ns = b.index_select(0, ns_idx)
-            a_ns = a.index_select(0, ns_idx)
-            z_ns = z.index_select(0, ns_idx)
-            out_ns = torch.empty_like(z_ns)
-            if d_toks > 0:
-                _run_decode(
-                    self,
-                    qkv_ns[:d_toks],
-                    b_ns[:d_toks],
-                    a_ns[:d_toks],
-                    z_ns[:d_toks],
-                    layer_meta.non_spec_state_indices_tensor[:d_toks],
-                    conv_state,
-                    ssm_state,
-                    out_ns[:d_toks],
-                )
-            if p_toks > 0:
-                _run_prefill(
-                    self,
-                    qkv_ns[d_toks:],
-                    b_ns[d_toks:],
-                    a_ns[d_toks:],
-                    z_ns[d_toks:],
-                    layer_meta,
-                    conv_state,
-                    ssm_state,
-                    out_ns[d_toks:],
-                )
-            core_attn_out.index_copy_(0, ns_idx, out_ns)
+            if (
+                ns_slice is not None
+                and ns_slice[1] - ns_slice[0] == n_ns
+                and 0 <= ns_slice[0]
+                and ns_slice[1] <= num_actual_tokens
+            ):
+                ns_s, ns_e = ns_slice
+                qkv_ns = mixed_qkv[ns_s:ns_e]
+                b_ns = b[ns_s:ns_e]
+                a_ns = a[ns_s:ns_e]
+                z_ns = z[ns_s:ns_e]
+                out_ns = core_attn_out[ns_s:ns_e]
+                if d_toks > 0:
+                    _run_decode(
+                        self,
+                        qkv_ns[:d_toks],
+                        b_ns[:d_toks],
+                        a_ns[:d_toks],
+                        z_ns[:d_toks],
+                        layer_meta.non_spec_state_indices_tensor[:d_toks],
+                        conv_state,
+                        ssm_state,
+                        out_ns[:d_toks],
+                    )
+                if p_toks > 0:
+                    _run_prefill(
+                        self,
+                        qkv_ns[d_toks:],
+                        b_ns[d_toks:],
+                        a_ns[d_toks:],
+                        z_ns[d_toks:],
+                        layer_meta,
+                        conv_state,
+                        ssm_state,
+                        out_ns[d_toks:],
+                    )
+                _STATS["mixed_megagdn_zerocopy"] += 1
+                if _STATS["mixed_megagdn_zerocopy"] == 1:
+                    print(
+                        f"[PyPTO Route4b] first mixed_megagdn_zerocopy hit active "
+                        f"(sp_slice={sp_slice}, ns_slice={ns_slice}, T_act={num_actual_tokens})",
+                        flush=True,
+                    )
+            else:
+                ns_idx = ns_tok_idx if ns_tok_idx.dtype == torch.int64 else ns_tok_idx.to(torch.int64)
+                qkv_ns = mixed_qkv.index_select(0, ns_idx)
+                b_ns = b.index_select(0, ns_idx)
+                a_ns = a.index_select(0, ns_idx)
+                z_ns = z.index_select(0, ns_idx)
+                out_ns = torch.empty_like(z_ns)
+                if d_toks > 0:
+                    _run_decode(
+                        self,
+                        qkv_ns[:d_toks],
+                        b_ns[:d_toks],
+                        a_ns[:d_toks],
+                        z_ns[:d_toks],
+                        layer_meta.non_spec_state_indices_tensor[:d_toks],
+                        conv_state,
+                        ssm_state,
+                        out_ns[:d_toks],
+                    )
+                if p_toks > 0:
+                    _run_prefill(
+                        self,
+                        qkv_ns[d_toks:],
+                        b_ns[d_toks:],
+                        a_ns[d_toks:],
+                        z_ns[d_toks:],
+                        layer_meta,
+                        conv_state,
+                        ssm_state,
+                        out_ns[d_toks:],
+                    )
+                core_attn_out.index_copy_(0, ns_idx, out_ns)
             _STATS["mixed_megagdn"] += 1
             maybe_save_kv_layer_to_connector("", [])
             return
@@ -2470,17 +2557,86 @@ def _patched_qwen3_5_cond_forward(
     )
 
 
+def _patched_gdn_meta_build(
+    self: Any,
+    common_prefix_len: int,
+    common_attn_metadata: Any,
+    num_accepted_tokens: torch.Tensor | None = None,
+    num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+    fast_build: bool = False,
+    num_actual_reqs: int | None = None,
+) -> Any:
+    res = _ORIG_GDN_META_BUILD(
+        self,
+        common_prefix_len,
+        common_attn_metadata,
+        num_accepted_tokens=num_accepted_tokens,
+        num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+        fast_build=fast_build,
+        num_actual_reqs=num_actual_reqs,
+    )
+    # Zero-GPU-sync CPU contiguous-slice detection for Route 4b (mixed spec + prefill/decode).
+    # Eliminates up to 8.45 GB HBM index_select/index_copy_ per mixed 8K step across 48 GDN layers.
+    if (
+        res is not None
+        and res.spec_sequence_masks is not None
+        and (res.num_prefills > 0 or res.num_decodes > 0)
+        and res.num_spec_decodes > 0
+        and num_decode_draft_tokens_cpu is not None
+    ):
+        try:
+            qsl_cpu = common_attn_metadata.query_start_loc_cpu
+            n_r = (
+                int(num_actual_reqs)
+                if num_actual_reqs is not None
+                else int(common_attn_metadata.num_reqs)
+            )
+            if qsl_cpu is not None and 1 <= n_r <= int(qsl_cpu.numel()) - 1:
+                sp_mask_buf = getattr(self, "spec_sequence_masks_cpu", None)
+                if sp_mask_buf is not None and int(sp_mask_buf.numel()) >= n_r:
+                    sp_mask = sp_mask_buf[:n_r]
+                else:
+                    sp_mask = num_decode_draft_tokens_cpu[:n_r] >= 0
+                q_lens = qsl_cpu[1 : n_r + 1] - qsl_cpu[:n_r]
+                n_sp_exp = int(res.num_spec_decode_tokens)
+                n_ns_exp = int(res.num_prefill_tokens) + int(res.num_decode_tokens)
+                n_act_exp = int(res.num_actual_tokens)
+                if (
+                    int(qsl_cpu[0].item()) == 0
+                    and int(q_lens[sp_mask].sum().item()) == n_sp_exp
+                    and int(q_lens[~sp_mask].sum().item()) == n_ns_exp
+                    and (n_sp_exp + n_ns_exp) == n_act_exp
+                    and int(qsl_cpu[n_r].item()) == n_act_exp
+                ):
+                    sp_pos = torch.nonzero(sp_mask & (q_lens > 0), as_tuple=False).reshape(-1)
+                    if sp_pos.numel() > 0:
+                        sp_s = int(qsl_cpu[int(sp_pos[0].item())].item())
+                        sp_e = int(qsl_cpu[int(sp_pos[-1].item()) + 1].item())
+                        if (sp_e - sp_s) == n_sp_exp:
+                            res._pypto_sp_slice = (sp_s, sp_e)
+                    ns_pos = torch.nonzero((~sp_mask) & (q_lens > 0), as_tuple=False).reshape(-1)
+                    if ns_pos.numel() > 0:
+                        ns_s = int(qsl_cpu[int(ns_pos[0].item())].item())
+                        ns_e = int(qsl_cpu[int(ns_pos[-1].item()) + 1].item())
+                        if (ns_e - ns_s) == n_ns_exp:
+                            res._pypto_ns_slice = (ns_s, ns_e)
+        except Exception:
+            pass
+    return res
+
+
 def _install_gdn_patch() -> None:
     global _PATCH_INSTALLED, _ORIG_FORWARD_CORE, _PREPARED_LINEAR_INPUT_CLS
     global _ORIG_W8A8_DYN_APPLY, _ORIG_W8A8_STATIC_APPLY, _ORIG_UNQUANT_APPLY
     global _ORIG_GEMMA_RMSNORM_FORWARD, _ORIG_RMSNORM_FORWARD, _ORIG_QWEN3_NEXT_ATTN_FORWARD
-    global _ORIG_QWEN3_5_CAUSAL_FORWARD, _ORIG_QWEN3_5_COND_FORWARD
+    global _ORIG_QWEN3_5_CAUSAL_FORWARD, _ORIG_QWEN3_5_COND_FORWARD, _ORIG_GDN_META_BUILD
     if _PATCH_INSTALLED or _BACKEND == "official":
         return
 
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+    from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
     from vllm_ascend.quantization.methods.base import PreparedLinearInput
 
     _PREPARED_LINEAR_INPUT_CLS = PreparedLinearInput
@@ -2488,6 +2644,9 @@ def _install_gdn_patch() -> None:
     _ORIG_FORWARD_CORE = vllm_gdn.AscendGatedDeltaNetAttention._forward_core
     vllm_gdn.AscendGatedDeltaNetAttention.forward = _patched_forward
     QwenGatedDeltaNetAttention.forward = _patched_forward
+
+    _ORIG_GDN_META_BUILD = AscendGDNAttentionMetadataBuilder.build
+    AscendGDNAttentionMetadataBuilder.build = _patched_gdn_meta_build
 
     if _ENABLE_MATMUL:
         from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod

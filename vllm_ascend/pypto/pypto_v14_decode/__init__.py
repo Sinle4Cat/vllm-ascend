@@ -6,8 +6,12 @@ Provides pure PyPTO in-kernel SHMEM mega-kernels (`K_GDN2GDN_MEGA`, `K_GDN2FA_ME
 TP=4 + DSpark K=7 target verification.
 """
 
-from .vllm_tp4_v14_ext import PyptoTP4V14Extension
+from .vllm_tp4_v14_ext import (
+    PyptoTP4V14Extension,
+    apply_default_pypto_runtime_env,
+)
 
 __all__ = [
     "PyptoTP4V14Extension",
+    "apply_default_pypto_runtime_env",
 ]
