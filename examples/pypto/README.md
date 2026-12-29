@@ -42,6 +42,10 @@ bash examples/pypto/serve_qwen38_27b_tp4_dspark5_v7.sh
 | `GDN_PYPTO_V14_L63_P2P` | `1` | Replace Layer 63 HCCL with Direct-IPC HCCS P2P inside V14-2K |
 | `GDN_PYPTO_PREFILL_AUX_AG_MAX_MIB` | `96` | Streaming Layer 63 `aux_hidden_states` AllGather memory cap (prevents HBM spikes at `T=8192/8448`) |
 | `GDN_PYPTO_DSPARK_MEGA` | `0` | Optional 5-layer DSpark draft megakernel |
+| `GDN_PYPTO_OPT_MAMBA_ALIGN_POST` | `1` | Bit-exact CPU upper-bound fast-skip for `mamba_cache_mode="align"` `postprocess_mamba_align_gpu` (skips Triton launch when no request can cross a Mamba block boundary) |
+| `GDN_PYPTO_MAMBA_TEMPORAL_TILES` | `1` | Override H100/GB200 `_TEMPORAL_TILES=16` to `1` for 40-AIV Ascend 910B4 (16x smaller Triton launch grid on boundary-crossing steps) |
+| `PYPTO_PKG_DIR` (serve script) | — | Prepend patched `pypto 0.3.1` package directory to `PYTHONPATH` (required to avoid `+16~26 ms/step` TPOT regression on stock `pypto 0.3.0`) |
+| `ENABLE_PREFIX_CACHING` (serve script) | `0` | Toggle `--no-enable-prefix-caching` (`0`) vs `--enable-prefix-caching` (`1`, `mamba_cache_mode="align"`) |
 
 ## 3. Verified 4× Ascend 910B4 (32GB) Performance (`Qwen3.8-27B-W8A8`, TP=4, DSpark-7, KV=16.40 GiB)
 
@@ -68,8 +72,34 @@ bash examples/pypto/serve_qwen38_27b_tp4_dspark5_v7.sh
 | `2k2k_c32` | Output Throughput | 1045.09 tok/s | **1400.16 tok/s** | **+34.0%** |
 | `gsm8k_32` (`C=16`) | Accuracy / Throughput | 93.75% (30/32) / 608.2 tok/s | **96.88% (31/32) / 700.1 tok/s** | **+3.13pp / +15.1%** |
 
-### Auto-Defaulted PyPTO Runtime Flags, `--enable-prefix-caching` (`align` mode) & `Route 4b` Zero-Copy
+## 5. `--enable-prefix-caching` (`align` Mode), `MambaAlignPost` Fast-Skip & Deployment Verification Checklist
 
-- **Zero-misconfiguration 10 `PYPTO_*` runtime flags**: Both `vllm_ascend/pypto/worker.py` and `vllm_tp4_v14_ext.py` automatically `setdefault(..., "1")` all 10 patched PyPTO runtime optimization env vars (`PYPTO_SHARED_RING_BUFFER`, `PYPTO_TRIM_EMBEDDED_CF_CACHE`, `PYPTO_FREE_ON_DESTROY`, `PYPTO_SHMEM_HOST_ARENA`, `PYPTO_FAST_CTRL_ENTRY`, `PYPTO_EARLY_STOP_BEFORE_RESTORE`, `PYPTO_FAST_SCHE_ALLOC`, `PYPTO_SKIP_RESERVED_CPU_CALL`, `PYPTO_SKIP_RING_EVENTS`, `PYPTO_LAUNCH_EARLY_MODE`) before `import pypto` (preserving any explicit caller override). Startup prints `[V14 PYPTO_RT]` with `pypto.__file__`, version, and `tpot_memreuse_patch=True|False` (emitting a warning if stock unpatched `pypto 0.3.0` is loaded). Pass `PYPTO_PKG_DIR=/path/to/pypto_pkg` to `serve_qwen38_27b_tp4_dspark{5,7}_v7.sh` to prepend the patched `0.3.1` runtime automatically.
-- **Full `--enable-prefix-caching` (`mamba_cache_mode="align"`) support**: `V14-2K` supports `mamba_cache_mode="align"` across `_fast_build_attention_metadata`, 1-replay `prep_graph` (`torch.gather` on `mr.seq_lens` + `MambaSpec` via `UniformTypeKVCacheSpecs.first_spec`), and `pypto_v14_forward` (toggle via `ENABLE_PREFIX_CACHING=1` in the serve scripts). Verified on Ascend 910B4: 9/9 block-boundary `NPUGraph` cases 100% bit-exact vs `mamba_get_block_table_tensor` (`B=8` replay `302.2 us`), real 2K/8K prefix-cache hits (`84.8%` / `97.7%`, `prefix_200_exact=True`), and `GSM8K-32 = 31/32 (96.88%)`.
+- **Zero-misconfiguration 10 `PYPTO_*` runtime flags**: Both `vllm_ascend/pypto/worker.py` and `vllm_tp4_v14_ext.py` automatically `setdefault(..., "1")` all 10 patched PyPTO runtime optimization env vars (`PYPTO_SHARED_RING_BUFFER`, `PYPTO_TRIM_EMBEDDED_CF_CACHE`, `PYPTO_FREE_ON_DESTROY`, `PYPTO_SHMEM_HOST_ARENA`, `PYPTO_FAST_CTRL_ENTRY`, `PYPTO_EARLY_STOP_BEFORE_RESTORE`, `PYPTO_FAST_SCHE_ALLOC`, `PYPTO_SKIP_RESERVED_CPU_CALL`, `PYPTO_SKIP_RING_EVENTS`, `PYPTO_LAUNCH_EARLY_MODE`) before `import pypto` (preserving any explicit caller override). Pass `PYPTO_PKG_DIR=/path/to/pypto_pkg` to `serve_qwen38_27b_tp4_dspark{5,7}_v7.sh` to prepend the patched `0.3.1` runtime automatically.
+- **Full `--enable-prefix-caching` (`mamba_cache_mode="align"`) support**: `V14-2K` supports `mamba_cache_mode="align"` across `_fast_build_attention_metadata`, 1-replay `prep_graph` (`torch.gather` on `mr.seq_lens` + `MambaSpec` via `UniformTypeKVCacheSpecs.first_spec`), and `pypto_v14_forward` (toggle via `ENABLE_PREFIX_CACHING=1` in the serve scripts).
+- **Bit-exact `MambaAlignPost` Fast-Skip & 40-AIV `_TEMPORAL_TILES=1`**: Stock vLLM hardcodes `_TEMPORAL_TILES=16` (for H100/GB200) and unconditionally launches `postprocess_mamba_fused_kernel[grid=(num_reqs, 96, 16)]` (up to 49,152 blocks at `C=32` on 40 AIV cores) every decode step. `GdnPyPtoWorker` checks the already-staged CPU numpy upper bound (`((num_computed + num_scheduled) // block_size) * block_size < num_computed + num_scheduled - num_draft`, zero GPU sync, verified 0 violations across 50,000 randomized full-`na` cases) to skip the Triton launch when no request can cross a block boundary (>95.5% skip at `bs=128`, >99% at hybrid `bs=896`), and sets `_TEMPORAL_TILES=1` on boundary-crossing steps (16× smaller grid).
 - **Mixed Prefill + Decode `Route 4b` Zero-Copy (`S8/S9`)**: CPU-side contiguous-slice detection in `AscendGDNAttentionMetadataBuilder.build` (zero GPU sync) eliminates `index_select`/`empty_like`/`index_copy_` on contiguous spec/non-spec mixed batches (`-45.07 ms` / `-30.4%` across 48 GDN layers at `T=8234 = 7x6 + 8192`, bit-exact `0.0` diff), paired with `_PREFILL_MEGA_MIXED_MIN_TOKENS=64` and zero-memset `_run_prefill` state scratch.
+
+### Deployment Startup & Runtime Log Checklist
+
+Confirm these lines appear when deploying with `ENABLE_PREFIX_CACHING=1`:
+
+1. `[V14 PYPTO_RT] file=.../pypto_pkg/pypto/__init__.py version=0.3.1 tpot_memreuse_patch=True | PYPTO_SHARED_RING_BUFFER=1 ... PYPTO_LAUNCH_EARLY_MODE=1` (no `[V14 PYPTO_RT WARNING]`).
+2. `[V14 INSTALLED] ... 'mamba_cache_mode': 'align', 'align_mode_supported': True, 'align_max_seq_supported': 33152, 'fast_build_am_hooked': True, 'prep_graphs_captured': 8, 'routed_target_aclgraph': True`.
+3. First-hit runtime logs:
+   - `[V14 PREP_GRAPH] first 1-replay prep_graph hit active (B_act=1, B_cap=1, mamba_cache_mode=align)`
+   - `[PyPTO MambaAlignPost] first fast-skip hit active (num_reqs=1, block_size=896, temporal_tiles=1)`
+   - `[PyPTO Route4b] first mixed_megagdn_zerocopy hit active (sp_slice=(0, 6), ns_slice=(6, 8070), T_act=8070)`
+4. On multi-container 910B4 hosts when using non-zero starting card blocks (e.g., NPUs `4,5,6,7`), launch Docker with `--privileged -e ASCEND_RT_VISIBLE_DEVICES=4,5,6,7` so `triton` `get_arch()` and `torch.npu.device_count()` cleanly see the 4 target devices.
+
+### Live 4×910B4 `--enable-prefix-caching` (`align`, DSpark `K=5`, 0 manual `PYPTO_*` env vars)
+
+| Scenario | Metric | Run #1 (pre-`first_spec` & pre-`MambaAlignPost`) | **Run #2 (full `align` + `prep_graph` + `MambaAlignPost`)** | Run #2 vs Run #1 |
+| :--- | :--- | ---: | ---: | ---: |
+| `hit_2k` (84.82% hit) | Warm TTFT / TPOT | 0.1744s / 13.031 ms | **0.1631s / 11.079 ms** | **-6.5% / -15.0%** (`exact_200=True`) |
+| `hit_8k` (97.73% hit) | Warm TTFT / TPOT | 0.1969s / 17.358 ms | **0.1785s / 14.518 ms** | **-9.3% / -16.4%** (**`exact_full=True`**) |
+| `20k300_c1` (0% hit) | TTFT / TPOT mean (p50) | 1.7818s / 14.115 ms | **1.8101s / 13.503 ms (12.637 ms)** | TPOT **-4.3%** (51.30 tok/s) |
+| `20k300_c4` (0% hit) | TTFT / TPOT mean (p50) | 8.3415s / 24.387 ms | **8.4038s / 22.767 ms (21.731 ms)** | TPOT **-6.6%** (77.26 tok/s) |
+| `8k_c8_cold_mixed` (0% hit, 8192/1024) | TTFT / TPOT mean (p50) | — | **2.2052s (p50 0.9195s) / 16.732 ms (15.120 ms)** | **404.86 tok/s**, `accept_len=4.297` |
+| `8k_c8_hit_mixed` (57.42% hit) | TTFT / TPOT mean (p50) | 1.4091s / 19.056 ms | **1.4186s / 17.761 ms (16.698 ms)** | TPOT **-6.8%** (358.05 tok/s) |
+| `gsm8k_32` (Run #1) | Accuracy / Throughput | **96.88% (31/32)** / 400.04 tok/s | — | `draft_accept_len=4.6125` (0 errors) |
+

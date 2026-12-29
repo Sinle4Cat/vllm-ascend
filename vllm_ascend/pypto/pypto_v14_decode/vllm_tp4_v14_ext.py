@@ -3819,10 +3819,15 @@ class PyptoTP4V14Extension:
                             "B_cap": B_cap,
                             "T": T_act,
                             "seqs": seq_lens_cur,
+                            "na": [
+                                int(x)
+                                for x in spec_meta0.spec_causal_conv1d.num_accepted_tokens[:B_act].detach().cpu().tolist()
+                            ],
                             "mamba_cache_mode": mamba_cache_mode,
                             "align_idx_exact": align_idx_exact,
                             "cos_min": round(min(row_cos), 6),
                             "cos_mean": round(sum(row_cos) / len(row_cos), 6),
+                            "row_cos": [round(x, 6) for x in row_cos[:12]],
                             "aux_cos_mins": aux_cos_mins,
                             "max_diff": round(float((a_f - b_f).abs().max().item()), 4),
                         }

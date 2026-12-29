@@ -26,6 +26,7 @@ import os
 import sys
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch_npu
@@ -115,6 +116,8 @@ _ENABLE_FUSE_SIGMOID_DYNQ = _IS_MECH1 and _ENABLE_MROPE and _env_flag("GDN_PYPTO
 _ENABLE_SHARE_GDN_INPROJ_QUANT = _IS_MECH1 and _env_flag("GDN_PYPTO_SHARE_GDN_INPROJ_QUANT", True)
 _ENABLE_FUSE_P2P_DYNQ = _IS_MECH1 and _ENABLE_P2P_NORM and _env_flag("GDN_PYPTO_FUSE_P2P_DYNQ", False)
 _ENABLE_DSPARK_MEGA = _IS_MECH1 and _env_flag("GDN_PYPTO_DSPARK_MEGA", False)
+_ENABLE_OPT_MAMBA_ALIGN_POST = _IS_MECH1 and _env_flag("GDN_PYPTO_OPT_MAMBA_ALIGN_POST", True)
+_MAMBA_TEMPORAL_TILES = max(1, int(os.getenv("GDN_PYPTO_MAMBA_TEMPORAL_TILES", "1")))
 _ENABLE_V14_DECODE = _IS_MECH1 and _env_flag("GDN_PYPTO_ENABLE_V14_DECODE", _VLLM_PYPTO_OPTIN)
 def _parse_v14_batch_sizes() -> tuple[int, ...] | str:
     raw = (
@@ -192,6 +195,8 @@ _STATS: dict[str, int] = {
     "fia_gate_dynquant_m1": 0,
     "prefill_mega_calls": 0,
     "prefill_mega_mixed_calls": 0,
+    "mamba_align_post_skipped": 0,
+    "mamba_align_post_ran": 0,
 }
 _CUMULATIVE_STATS: dict[str, int] = {k: 0 for k in _STATS}
 
@@ -209,6 +214,7 @@ _ORIG_QWEN3_NEXT_ATTN_FORWARD = None
 _ORIG_QWEN3_5_CAUSAL_FORWARD = None
 _ORIG_QWEN3_5_COND_FORWARD = None
 _ORIG_GDN_META_BUILD = None
+_ORIG_POSTPROCESS_MAMBA_ALIGN_GPU = None
 _PREFILL_MEGA_ENGINE = None
 _PATCH_INSTALLED = False
 
@@ -2625,11 +2631,68 @@ def _patched_gdn_meta_build(
     return res
 
 
+def _patched_postprocess_mamba_align_gpu(
+    *,
+    bufs: Any,
+    num_reqs: int,
+    num_accepted_tokens_gpu: torch.Tensor,
+    num_accepted_tokens_cpu_tensor: torch.Tensor,
+    input_batch: Any,
+    kv_cache_config: Any,
+    forward_context: dict[str, Any],
+    mamba_state_copy_funcs: Any,
+) -> None:
+    """Bit-exact fast-skip for `mamba_cache_mode == "align"` postprocess on Ascend 910B4."""
+    ctx = getattr(bufs, "postprocess_align", None)
+    if (
+        num_reqs > 0
+        and ctx is not None
+        and getattr(ctx, "is_initialized", False)
+        and ctx.num_computed_tokens_buf is not None
+        and ctx.num_scheduled_tokens_buf is not None
+        and ctx.num_draft_tokens_buf is not None
+    ):
+        bs = int(ctx.block_size)
+        if bs > 0:
+            n_comp = ctx.num_computed_tokens_buf.np[:num_reqs]
+            n_sched = ctx.num_scheduled_tokens_buf.np[:num_reqs]
+            n_draft = ctx.num_draft_tokens_buf.np[:num_reqs]
+            tot = n_comp.astype(np.int64) + n_sched.astype(np.int64)
+            run_toks = tot - n_draft.astype(np.int64)
+            max_aligned = (tot // bs) * bs
+            if bool((n_draft >= 0).all()) and not bool((max_aligned >= run_toks).any()):
+                num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
+                    num_accepted_tokens_gpu[:num_reqs], non_blocking=True
+                )
+                _STATS["mamba_align_post_skipped"] += 1
+                if _STATS["mamba_align_post_skipped"] == 1:
+                    is_r0 = (not dist.is_initialized()) or (dist.get_rank() == 0)
+                    if is_r0:
+                        print(
+                            f"[PyPTO MambaAlignPost] first fast-skip hit active "
+                            f"(num_reqs={num_reqs}, block_size={bs}, temporal_tiles={_MAMBA_TEMPORAL_TILES})",
+                            flush=True,
+                        )
+                return
+    _STATS["mamba_align_post_ran"] += 1
+    return _ORIG_POSTPROCESS_MAMBA_ALIGN_GPU(
+        bufs=bufs,
+        num_reqs=num_reqs,
+        num_accepted_tokens_gpu=num_accepted_tokens_gpu,
+        num_accepted_tokens_cpu_tensor=num_accepted_tokens_cpu_tensor,
+        input_batch=input_batch,
+        kv_cache_config=kv_cache_config,
+        forward_context=forward_context,
+        mamba_state_copy_funcs=mamba_state_copy_funcs,
+    )
+
+
 def _install_gdn_patch() -> None:
     global _PATCH_INSTALLED, _ORIG_FORWARD_CORE, _PREPARED_LINEAR_INPUT_CLS
     global _ORIG_W8A8_DYN_APPLY, _ORIG_W8A8_STATIC_APPLY, _ORIG_UNQUANT_APPLY
     global _ORIG_GEMMA_RMSNORM_FORWARD, _ORIG_RMSNORM_FORWARD, _ORIG_QWEN3_NEXT_ATTN_FORWARD
     global _ORIG_QWEN3_5_CAUSAL_FORWARD, _ORIG_QWEN3_5_COND_FORWARD, _ORIG_GDN_META_BUILD
+    global _ORIG_POSTPROCESS_MAMBA_ALIGN_GPU
     if _PATCH_INSTALLED or _BACKEND == "official":
         return
 
@@ -2647,6 +2710,18 @@ def _install_gdn_patch() -> None:
 
     _ORIG_GDN_META_BUILD = AscendGDNAttentionMetadataBuilder.build
     AscendGDNAttentionMetadataBuilder.build = _patched_gdn_meta_build
+
+    if _ENABLE_OPT_MAMBA_ALIGN_POST:
+        try:
+            from vllm.v1.worker import mamba_utils as _vllm_mamba_utils
+
+            if hasattr(_vllm_mamba_utils, "_TEMPORAL_TILES"):
+                _vllm_mamba_utils._TEMPORAL_TILES = _MAMBA_TEMPORAL_TILES
+            if hasattr(_vllm_mamba_utils, "postprocess_mamba_align_gpu"):
+                _ORIG_POSTPROCESS_MAMBA_ALIGN_GPU = _vllm_mamba_utils.postprocess_mamba_align_gpu
+                _vllm_mamba_utils.postprocess_mamba_align_gpu = _patched_postprocess_mamba_align_gpu
+        except Exception as exc:
+            logger.warning("Skipping Mamba align postprocess optimization patch: %s", exc)
 
     if _ENABLE_MATMUL:
         from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
