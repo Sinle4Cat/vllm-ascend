@@ -4225,8 +4225,7 @@ class PyptoTP4V14Extension:
             mr.model = _make_v14_target_router(keep_target_aclgraph_wrapper, self)
             routed_target_aclgraph = True
 
-        # Install non-invasive DSpark 5-layer + Contiguous Markov UpdatableGraph accelerator
-        # (replaces ~16.9ms eager draft pass with 1 captured UpdatableGraph replay!)
+        # Install non-invasive DSpark 5-layer + Context-KV + W8A8 + Markov UpdatableGraph v2
         dspark_draft_graph_info = None
         if not (isinstance(dspark_mega_info, dict) and dspark_mega_info.get("installed", False)):
             try:
@@ -4239,11 +4238,29 @@ class PyptoTP4V14Extension:
                     update_stream=update_stream,
                     tp_dev_grp=tp_dev_grp,
                     rank=rank,
+                    m1_ext=m1_ext,
                 )
             except Exception as ex:
                 if rank == 0:
                     print(f"[DSPARK_GRAPH] install skipped due to error: {ex}", flush=True)
                 dspark_draft_graph_info = {"installed": False, "error": str(ex)}
+
+        # Install non-invasive TP-sharded Fast Greedy LM Head + Rejection Sampler bypass (P0-2)
+        fast_greedy_lm_info = None
+        try:
+            from .pypto_v14_fast_greedy_logits import try_install_fast_greedy_logits
+
+            fast_greedy_lm_info = try_install_fast_greedy_logits(
+                worker=self,
+                batch_sizes=batch_sizes,
+                q_len=Q,
+                tp_dev_grp=tp_dev_grp,
+                rank=rank,
+            )
+        except Exception as ex:
+            if rank == 0:
+                print(f"[FAST_GREEDY_LM] install skipped due to error: {ex}", flush=True)
+            fast_greedy_lm_info = {"installed": False, "error": str(ex)}
 
         free_end_gb = torch.npu.mem_get_info()[0] / 1024**3
         info = {
@@ -4288,6 +4305,10 @@ class PyptoTP4V14Extension:
                 isinstance(dspark_draft_graph_info, dict) and dspark_draft_graph_info.get("installed", False)
             ),
             "dspark_draft_graph": dspark_draft_graph_info,
+            "fast_greedy_lm_installed": bool(
+                isinstance(fast_greedy_lm_info, dict) and fast_greedy_lm_info.get("installed", False)
+            ),
+            "fast_greedy_lm": fast_greedy_lm_info,
             "enable_mixed": bool(enable_mixed),
             "mixed_max_tokens": int(mixed_max_tokens),
             "max_seq": rope_len - 1,

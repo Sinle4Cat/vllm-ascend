@@ -605,8 +605,14 @@ class PyPtoPrefillMegaEngine:
 
     def _plan_w8a8_chunks(self, t: int) -> tuple[int, int, list[tuple[int, int, int, int, int]]]:
         align = 8 * self.tp_size
-        if t >= 4096:
-            k_pipe = 4
+        pipe_env = int(os.environ.get("GDN_PYPTO_PREFILL_PIPE_CHUNKS", "0") or "0")
+        if pipe_env >= 1 and t >= 1024:
+            k_pipe = pipe_env
+            p2p_cores = _PREFILL_P2P_CORES if k_pipe > 1 else 0
+        elif t >= 4096:
+            # Paired 910B4 64L silicon verification (same NPUs 4-7): K=3 beats K=4 by -16..19ms on 8K mixed prefill
+            # (580.6 vs 599.5ms) and -6.6ms on pure 8K prefill (562.1 vs 568.7ms), with -61ms less CPU dispatch!
+            k_pipe = 3
             p2p_cores = _PREFILL_P2P_CORES
         elif t >= 1024:
             k_pipe = 2

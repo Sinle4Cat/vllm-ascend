@@ -3573,6 +3573,7 @@ class GdnPyPtoWorker(NPUWorker, _V14DecodeMixin):
                 "v14_decode": v14_installed,
                 "dspark_mega": bool(getattr(self, "_dspark_mega_info", None)),
                 "dspark_draft_graph": bool(getattr(self, "_pypto_dspark_draft_graph_state", None)),
+                "fast_greedy_logits": bool(getattr(self, "_pypto_fast_greedy_logits_state", None)),
                 "fuse_swiglu_dynq": _FUSED_SWIGLU_MLPS > 0,
                 "fuse_sigmoid_dynq": _FUSED_SIGMOID_ATTNS > 0,
                 "share_gdn_inproj_quant": _SHARED_GDN_INPROJS > 0,
@@ -3594,6 +3595,10 @@ class GdnPyPtoWorker(NPUWorker, _V14DecodeMixin):
             rec["dspark_mega"] = getattr(self, "_dspark_mega_info", None)
         if getattr(self, "_pypto_dspark_draft_graph_state", None) is not None:
             rec["dspark_draft_graph"] = dict(getattr(self, "_pypto_dspark_draft_graph_state"))
+        if getattr(self, "_pypto_fast_greedy_logits_state", None) is not None:
+            rec["fast_greedy_logits"] = {
+                k: v for k, v in getattr(self, "_pypto_fast_greedy_logits_state").items() if not k.startswith("_")
+            }
         if _BACKEND == "pypto_mech1" and _EXT is not None:
             rec["workspace_pool"] = dict(_EXT.workspace_stats())
             rec["p2p_sticky_error"] = int(_EXT.check_p2p_errors())
