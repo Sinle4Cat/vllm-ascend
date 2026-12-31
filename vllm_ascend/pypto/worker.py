@@ -3362,6 +3362,13 @@ class GdnPyPtoWorker(NPUWorker, _V14DecodeMixin):
                     _PREFILL_MEGA_ENGINE = try_build_prefill_mega_engine(
                         self.model_runner.get_model(), _EXT, _STATS
                     )
+                    if (
+                        _PREFILL_MEGA_ENGINE is not None
+                        and drafter is not None
+                        and getattr(drafter, "model", None) is not None
+                        and hasattr(_PREFILL_MEGA_ENGINE, "bind_dspark_sp_fc")
+                    ):
+                        _PREFILL_MEGA_ENGINE.bind_dspark_sp_fc(drafter.model)
             logger.info(
                 "GdnPyPtoWorker rank=%d pre-cached %d GDN layers + %d MRoPE layers + %d FRACTAL_NZ BF16 linears (backend=%s)",
                 dist.get_rank() if dist.is_initialized() else 0,
@@ -3559,8 +3566,13 @@ class GdnPyPtoWorker(NPUWorker, _V14DecodeMixin):
                 "qkvzba": _ENABLE_QKVZBA,
                 "mrope": _ENABLE_MROPE,
                 "prefill_mega": _ENABLE_PREFILL_MEGA and (_PREFILL_MEGA_ENGINE is not None),
+                "prefill_sp_fc": bool(
+                    _PREFILL_MEGA_ENGINE is not None
+                    and getattr(_PREFILL_MEGA_ENGINE, "_sp_fc_module", None) is not None
+                ),
                 "v14_decode": v14_installed,
                 "dspark_mega": bool(getattr(self, "_dspark_mega_info", None)),
+                "dspark_draft_graph": bool(getattr(self, "_pypto_dspark_draft_graph_state", None)),
                 "fuse_swiglu_dynq": _FUSED_SWIGLU_MLPS > 0,
                 "fuse_sigmoid_dynq": _FUSED_SIGMOID_ATTNS > 0,
                 "share_gdn_inproj_quant": _SHARED_GDN_INPROJS > 0,
@@ -3580,6 +3592,8 @@ class GdnPyPtoWorker(NPUWorker, _V14DecodeMixin):
             rec["v14_decode"] = v14_snap
         if getattr(self, "_dspark_mega_info", None) is not None:
             rec["dspark_mega"] = getattr(self, "_dspark_mega_info", None)
+        if getattr(self, "_pypto_dspark_draft_graph_state", None) is not None:
+            rec["dspark_draft_graph"] = dict(getattr(self, "_pypto_dspark_draft_graph_state"))
         if _BACKEND == "pypto_mech1" and _EXT is not None:
             rec["workspace_pool"] = dict(_EXT.workspace_stats())
             rec["p2p_sticky_error"] = int(_EXT.check_p2p_errors())

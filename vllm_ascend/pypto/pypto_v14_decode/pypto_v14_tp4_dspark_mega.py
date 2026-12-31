@@ -150,7 +150,7 @@ def _tile_params_v14(T: int):
       - T=6  (B=1, Q=6): m_t=8,  bfly (ar_mr=1), mr=1 -> 442.0us gdn / 449.1us rmsq, skew=0.0
       - T=12 (B=2, Q=6): m_t=12, bfly (ar_mr=1), mr=2 -> 617.0us gdn / 438.7us rmsq, skew=0.0
       - T=24 (B=4, Q=6): m_t=24, bfly (ar_mr=1), mr=2 -> 380.3us gdn / 520.0us rmsq (1.66x-2.17x vs dual_bfly!)
-      - T=48 (B=8, Q=6): m_t=32, dual_bfly (ar_mr=2), k1/k3/k4=4/8 -> 408.8us gdn / 529.9us rmsq (2.02x vs m_t=16!)
+      - T=48 (B=8, Q=6): m_t=48, dual_bfly (ar_mr=2), k1/k3/k4=4/8 -> 388.3us gdn / 381.2us rmsq in NPUGraph (-4.18ms/step vs m_t=32!)
       - T=96 (B=16,Q=6): m_t=64, dual_bfly (ar_mr=2), k3=16, qkv/z=4 -> 484.4us gdn / 436.0us rmsq (1.87x vs m_t=32!)
     Note: for H=5120, `mr` and `ar_mr` MUST stay <= 2 (3-4 live FP32 buffers * 2 rows * 20KB <= 160KB < 192KB UB).
     """
@@ -202,8 +202,9 @@ def _tile_params_v14(T: int):
             ar_mode="dual_bfly" if ar_dual_ok else "bfly", ar_mr=2 if ar_dual_ok else 1,
         )
     elif T >= 48:
+        t48_mt = int(os.environ.get("GDN_PYPTO_V14_T48_MT", "48"))
         return dict(
-            m_t=32,
+            m_t=t48_mt if T == 48 else 32,
             k1_y_tok=4 if (T % 4 == 0) else 2,
             k1_q_mr=4 if (T % 4 == 0) else 2,
             mr=2, kal1_5120=1024, gu_kbl1=512, dn_kal1=768, dn_kbl1=768,

@@ -928,6 +928,11 @@ class PyptoTP4V14Extension:
 
         # Probe already-initialized Mechanism 1 Ascend C extension for P0-1 (MegaGdnMtpDecode + Layer 63 P2P)
         m1_ext = _probe_m1_ext()
+        m1_supports_ab_pad32 = bool(
+            m1_ext is not None
+            and getattr(m1_ext, "supports_ab_pad32", False)
+            and _env_flag("GDN_PYPTO_V14_AB_PAD32_ZEROCOPY", "1")
+        )
         want_mega_mtp = _env_flag("GDN_PYPTO_V14_USE_MEGA_MTP", "1")
         want_l63_p2p = _env_flag("GDN_PYPTO_V14_L63_P2P", "1")
         p2p_l63_max_T = int(os.environ.get("GDN_PYPTO_V14_L63_P2P_MAX_T", "256"))
@@ -1741,6 +1746,15 @@ class PyptoTP4V14Extension:
             ):
                 provs = [_TndFIAProvider() for _ in range(16)]
                 y_keep = []
+                # Pre-create zero-copy strided [B, Q, 12] views over ab_pad_buf [T, 32]
+                # (eliminates 47 unpack_ab_pad32_triton launches = -2.5~2.6 ms/step!)
+                if _use_mtp and _bkm == "2k" and m1_supports_ab_pad32 and _abpad is not None:
+                    _ab_pad_3d = _abpad.view(_B, Q, ab_pad)
+                    _a_pad_view = _ab_pad_3d[:, :, :n_v_gdn_tp]
+                    _b_pad_view = _ab_pad_3d[:, :, ab_b_off : ab_b_off + n_v_gdn_tp]
+                else:
+                    _a_pad_view = None
+                    _b_pad_view = None
 
                 def _run_with_norm(capture_fia=True, skv_override=None):
                     skv = [Q] * _B if skv_override is None else skv_override
@@ -1844,13 +1858,22 @@ class PyptoTP4V14Extension:
                                 # P0-1: Single fused Ascend C AIV MegaGdnMtpDecode replaces ALL 5 unfused GDN ops
                                 # (causal_conv1d_update + _qkc.copy_ + l2norm_fwd + recurrent_gdn + gdn_norm_gate)!
                                 if _bkm == "2k" and gi > 0:
-                                    unpack_ab_pad32_triton(_abpad, _braw, _araw)
+                                    if _a_pad_view is not None:
+                                        _b_in_mtp = _b_pad_view
+                                        _a_in_mtp = _a_pad_view
+                                    else:
+                                        unpack_ab_pad32_triton(_abpad, _braw, _araw)
+                                        _b_in_mtp = _braw.view(_B, Q, n_v_gdn_tp)
+                                        _a_in_mtp = _araw.view(_B, Q, n_v_gdn_tp)
+                                else:
+                                    _b_in_mtp = _braw.view(_B, Q, n_v_gdn_tp)
+                                    _a_in_mtp = _araw.view(_B, Q, n_v_gdn_tp)
                                 ssi_2d = _ssis[gid].view(_B, Q)
                                 m1_ext.run_mtp_decode_m1(
                                     _qkv.view(_B, Q, cw),
                                     _z.view(_B, Q, n_v_gdn_tp, d_gdn),
-                                    _braw.view(_B, Q, n_v_gdn_tp),
-                                    _araw.view(_B, Q, n_v_gdn_tp),
+                                    _b_in_mtp,
+                                    _a_in_mtp,
                                     G["conv_w_mtp"],
                                     g_kv[0],
                                     G["a_log_mtp"],
@@ -4202,6 +4225,26 @@ class PyptoTP4V14Extension:
             mr.model = _make_v14_target_router(keep_target_aclgraph_wrapper, self)
             routed_target_aclgraph = True
 
+        # Install non-invasive DSpark 5-layer + Contiguous Markov UpdatableGraph accelerator
+        # (replaces ~16.9ms eager draft pass with 1 captured UpdatableGraph replay!)
+        dspark_draft_graph_info = None
+        if not (isinstance(dspark_mega_info, dict) and dspark_mega_info.get("installed", False)):
+            try:
+                from .pypto_v14_dspark_graph import try_install_dspark_draft_graph
+
+                dspark_draft_graph_info = try_install_dspark_draft_graph(
+                    worker=self,
+                    batch_sizes=batch_sizes,
+                    max_seq=self._pypto_max_seq,
+                    update_stream=update_stream,
+                    tp_dev_grp=tp_dev_grp,
+                    rank=rank,
+                )
+            except Exception as ex:
+                if rank == 0:
+                    print(f"[DSPARK_GRAPH] install skipped due to error: {ex}", flush=True)
+                dspark_draft_graph_info = {"installed": False, "error": str(ex)}
+
         free_end_gb = torch.npu.mem_get_info()[0] / 1024**3
         info = {
             "rank": rank,
@@ -4234,12 +4277,17 @@ class PyptoTP4V14Extension:
             "batch_sizes": list(batch_sizes),
             "buckets_source": buckets_source,
             "mega_mtp_eligible": bool(all_gdn_mtp_eligible),
+            "ab_pad32_zerocopy": bool(m1_supports_ab_pad32),
             "mtp_ineligible_reason": mtp_ineligible_reason,
             "use_mega_mtp_buckets": [b for b in batch_sizes if bundles[b]["use_mega_mtp"]],
             "use_l63_p2p_buckets": [b for b in batch_sizes if bundles[b]["use_l63_p2p"]],
             "dspark_mega_installed": bool(isinstance(dspark_mega_info, dict) and dspark_mega_info.get("installed", False)),
             "dspark_mega": dspark_mega_info,
             "dspark_mega_info": dspark_mega_info,
+            "dspark_draft_graph_installed": bool(
+                isinstance(dspark_draft_graph_info, dict) and dspark_draft_graph_info.get("installed", False)
+            ),
+            "dspark_draft_graph": dspark_draft_graph_info,
             "enable_mixed": bool(enable_mixed),
             "mixed_max_tokens": int(mixed_max_tokens),
             "max_seq": rope_len - 1,

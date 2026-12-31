@@ -65,6 +65,24 @@ _PREFILL_BATCH_BA = os.getenv("GDN_PYPTO_PREFILL_BATCH_BA", "1").strip().lower()
     "no",
     "off",
 )
+_PREFILL_PAD_SP = os.getenv("GDN_PYPTO_PREFILL_PAD_SP", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_PREFILL_SHARDED_L63 = os.getenv("GDN_PYPTO_PREFILL_SHARDED_L63", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_PREFILL_SP_FC = os.getenv("GDN_PYPTO_PREFILL_SP_FC", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 _SCRATCH_CACHE_MAX_T = 2048  # Ephemeral slab above 2048 so Decode never loses HBM
 
 
@@ -405,6 +423,74 @@ class PyPtoPrefillMegaEngine:
         # so non-interleaved qkvz_ba can batch in_proj_ba + run_split_ba_m1 once per layer.
         self._empty_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
         self._can_skip_gqa_ba = int(self._empty_bf16.data_ptr()) == 0
+        # Optional sharded DSpark `fc` projection bound via `bind_dspark_sp_fc(drafter_model)`.
+        self._sp_fc_module: Any = None
+        self._sp_fc_num_aux: int = 0
+
+    def bind_dspark_sp_fc(self, drafter_model: Any) -> bool:
+        """Bind DSpark/DFlash ReplicatedLinear `fc` for sharded [T/P, 5*H] -> [T/P, H] projection.
+
+        Non-invasively wraps `drafter_model.combine_hidden_states` so already-projected
+        `[..., H]` tensors from Prefill Mega pass through zero-copy while Decode `[..., 5*H]`
+        tensors continue calling the original `fc`.
+        """
+        if not _PREFILL_SP_FC or self.mode != "w8a8_dyn" or drafter_model is None:
+            return False
+        inner = getattr(drafter_model, "model", None)
+        fc = getattr(inner, "fc", None) if inner is not None else None
+        if inner is None or fc is None:
+            return False
+        if not bool(getattr(inner, "use_aux_hidden_state", False)):
+            return False
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+
+        if not isinstance(fc, ReplicatedLinear):
+            return False
+        if getattr(fc, "bias", None) is not None:
+            return False
+        aux_layers = tuple(
+            int(x) for x in (getattr(self.model, "aux_hidden_state_layers", ()) or ())
+        )
+        if not aux_layers or (0 in aux_layers) or (self.num_layers in aux_layers):
+            return False
+        num_aux = len(aux_layers)
+        if int(getattr(fc, "output_size", 0)) != self.hidden_size:
+            return False
+        if int(getattr(fc, "input_size", 0)) != num_aux * self.hidden_size:
+            return False
+        if not hasattr(drafter_model, "combine_hidden_states"):
+            return False
+
+        orig_combine = getattr(
+            drafter_model, "_pypto_sp_fc_orig_combine", drafter_model.combine_hidden_states
+        )
+        drafter_model._pypto_sp_fc_orig_combine = orig_combine
+        expected_out_h = self.hidden_size
+
+        def _wrapped_combine_hidden_states(hidden_states: torch.Tensor) -> torch.Tensor:
+            if hidden_states.shape[-1] == expected_out_h:
+                return hidden_states
+            return orig_combine(hidden_states)
+
+        drafter_model.combine_hidden_states = _wrapped_combine_hidden_states
+        self._sp_fc_module = fc
+        self._sp_fc_num_aux = num_aux
+        self._logged_sp_fc_hit = False
+        if self.tp_rank == 0:
+            print(
+                f"[PyPTO PrefillMega] Bound sharded DSpark SP-fc "
+                f"(cls={type(fc).__name__}, num_aux={num_aux}, "
+                f"{num_aux * self.hidden_size}->{self.hidden_size}, TP={self.tp_size})",
+                flush=True,
+            )
+        logger.info(
+            "Bound sharded DSpark SP-fc to PyPtoPrefillMegaEngine (num_aux=%d, %d -> %d, TP=%d)",
+            num_aux,
+            num_aux * self.hidden_size,
+            self.hidden_size,
+            self.tp_size,
+        )
+        return True
 
     def _alloc_scratch_dict(self, cap: int, max_chunk_t: int) -> dict[str, torch.Tensor]:
         dev = self.device
@@ -670,8 +756,18 @@ class PyPtoPrefillMegaEngine:
         embed_out: torch.Tensor,
         pos_norm: torch.Tensor,
     ) -> torch.Tensor:
-        t = int(embed_out.shape[0])
+        t_act = int(embed_out.shape[0])
         H = self.hidden_size
+        align = 8 * self.tp_size
+        # Opt 1A: Virtually pad non-aligned large prefills/mixed batches (t_act >= 256)
+        # by 1..(8*TP-1) rows so n_tail == 0, eliminating all 127 Mode-3 tail kernels and
+        # unlocking Sharded L63 + SP-fc on 100% of mixed prefills!
+        if _PREFILL_PAD_SP and t_act >= 256 and (t_act % align) != 0:
+            t = ((t_act + align - 1) // align) * align
+            self.stats["prefill_pad_sp_calls"] = self.stats.get("prefill_pad_sp_calls", 0) + 1
+        else:
+            t = t_act
+        has_pad = t > t_act
         k_pipe, p2p_cores, chunks = self._plan_w8a8_chunks(t)
         use_2stream = k_pipe > 1
         max_chunk_t = max(e - s for s, e, _, _, _ in chunks)
@@ -683,16 +779,34 @@ class PyPtoPrefillMegaEngine:
         main_stream = torch.npu.current_stream()
         p2p_stream = self.p2p_stream
 
+        attn_slab = scr["attn_slab"]
+        if has_pad:
+            off_e = _align256(t * H)
+            embed_pad = attn_slab[off_e : off_e + t * H].view(t, H)
+            embed_pad[:t_act].copy_(embed_out)
+            embed_pad[t_act:].zero_()
+            if pos_norm.ndim == 1:
+                pos_pad = torch.zeros((t,), dtype=pos_norm.dtype, device=pos_norm.device)
+                pos_pad[:t_act].copy_(pos_norm)
+            else:
+                pos_pad = torch.zeros(
+                    (pos_norm.shape[0], t), dtype=pos_norm.dtype, device=pos_norm.device
+                )
+                pos_pad[:, :t_act].copy_(pos_norm)
+        else:
+            embed_pad = embed_out
+            pos_pad = pos_norm
+
         res_sh = scr["res_sh"][:t_sp_sh]
         for s, _e, sp_len, rs, re in chunks:
             if sp_len > 0:
                 sh_len = re - rs
                 src_s = s + self.tp_rank * sh_len
-                res_sh[rs:re].copy_(embed_out[src_s : src_s + sh_len])
+                res_sh[rs:re].copy_(embed_pad[src_s : src_s + sh_len])
         res_tail = scr["res_tail"][:n_tail] if n_tail > 0 else None
         if n_tail > 0:
             assert res_tail is not None
-            res_tail.copy_(embed_out[t_sp:t])
+            res_tail.copy_(embed_pad[t_sp:t])
 
         x_i8_ring = (scr["x_i8_0"][:t], scr["x_i8_1"][:t])
         x_sc_ring = (scr["x_sc_0"][:t], scr["x_sc_1"][:t])
@@ -700,11 +814,10 @@ class PyPtoPrefillMegaEngine:
         x1_sc = scr["x1_sc"][:t]
         chunk_i8 = scr["chunk_i8"]
         chunk_sc = scr["chunk_sc"]
-        attn_slab = scr["attn_slab"]
 
         p0 = self.plans[0]
         h0_bf = attn_slab[: t * H].view(t, H)
-        self.ext.run_rmsnorm_m1(embed_out, p0.in_norm_w, h0_bf, p0.in_norm_eps, True)
+        self.ext.run_rmsnorm_m1(embed_pad, p0.in_norm_w, h0_bf, p0.in_norm_eps, True)
         self.stats["local_rmsnorm_m1"] += 1
         self.ext.run_dynquant_m1(h0_bf, x_i8_ring[0], x_sc_ring[0], 0)
         self.stats["dynquant_m1"] += 1
@@ -722,20 +835,18 @@ class PyPtoPrefillMegaEngine:
         if 0 in aux_set:
             aux_hidden_states.append(embed_out.clone())
 
-        # P1-1: Defer mid-loop aux_hidden_states AllGathers to Layer 63!
-        # Stage sharded [t_sp/P, H] copies directly on p2p_stream right after each P2P_SP2
-        # chunk (0 main_stream drain, 0 mid-loop HCCL AllGather).
-        # To prevent hitting the HBM ceiling under tight KV budgets (expandable_segments
-        # compaction storms when gathered_batch + 5*aux_t > ~1 GiB at T=8192/8448):
-        #   - When max_slots_per_ag > 1 (small/medium T <= 2048): pack into contiguous
-        #     aux_sh_buf and issue batched AllGather (<= _PREFILL_AUX_AG_MAX_MIB).
-        #   - When max_slots_per_ag == 1 (large T >= 4096): store separate per-layer
-        #     sharded tensors and reuse ONE single [tp_size, t_sp_sh, H] gather buffer,
-        #     freeing each sharded tensor BEFORE allocating its full [T, H] output
-        #     (matches v6 peak HBM within 0 MiB while keeping 0 mid-loop stream drains!).
         mid_aux_layers = sorted(lid for lid in aux_set if 1 <= lid < self.num_layers)
         num_mid_aux = len(mid_aux_layers)
         mid_aux_to_slot = {lid: i for i, lid in enumerate(mid_aux_layers)}
+        use_sharded_l63 = bool(_PREFILL_SHARDED_L63 and n_tail == 0 and t_sp_sh > 0)
+        use_sp_fc = bool(
+            _PREFILL_SP_FC
+            and use_sharded_l63
+            and self._sp_fc_module is not None
+            and (0 not in aux_set)
+            and (self.num_layers not in aux_set)
+            and num_mid_aux == self._sp_fc_num_aux
+        )
         single_full_bytes = self.tp_size * t_sp_sh * H * 2
         if _PREFILL_AUX_AG_MAX_MIB > 0 and single_full_bytes > 0:
             max_slots_per_ag = max(
@@ -744,8 +855,9 @@ class PyPtoPrefillMegaEngine:
         else:
             max_slots_per_ag = num_mid_aux + 1
         use_batched_aux_sh = (num_mid_aux > 0 and t_sp_sh > 0 and max_slots_per_ag > 1)
+        aux_sh_slots = num_mid_aux if use_sharded_l63 else (num_mid_aux + 1)
         aux_sh_buf: torch.Tensor | None = (
-            torch.empty((num_mid_aux + 1, t_sp_sh, H), dtype=torch.bfloat16, device=self.device)
+            torch.empty((aux_sh_slots, t_sp_sh, H), dtype=torch.bfloat16, device=self.device)
             if use_batched_aux_sh
             else None
         )
@@ -879,7 +991,7 @@ class PyPtoPrefillMegaEngine:
                     self.stats["qkvzba_m1"] += 1
 
                 torch.ops.vllm.pypto_qwen_gdn_attention_core(
-                    gdn_qkv, gdn_b, gdn_a, gdn_z, gdn_out, attn.prefix
+                    gdn_qkv[:t_act], gdn_b[:t_act], gdn_a[:t_act], gdn_z[:t_act], gdn_out[:t_act], attn.prefix
                 )
                 ao_cols = lp.gdn_nv_local * lp.gdn_vd
                 attn_out = gdn_out.view(t, ao_cols)
@@ -898,7 +1010,7 @@ class PyPtoPrefillMegaEngine:
                         main_stream.wait_event(prev_ev_sp2[c])
                         live_dn_prev[c] = None
                     qkv_c = self._qmm(attn.qkv_proj, x_cur_i8[s:e], x_cur_sc[s:e])
-                    pos_c = pos_norm[s:e] if pos_norm.ndim == 1 else pos_norm[:, s:e]
+                    pos_c = pos_pad[s:e] if pos_pad.ndim == 1 else pos_pad[:, s:e]
                     self.ext.run_split_qkv_rmsnorm_mrope_m1(
                         qkv_c,
                         lp.fa_q_norm_w,
@@ -922,34 +1034,46 @@ class PyPtoPrefillMegaEngine:
                     del qkv_c
                     self.stats["mrope_m1"] += 1
 
-                attn_out = attn.attn(fa_q, fa_k, fa_v)
+                attn_out = attn.attn(fa_q[:t_act], fa_k[:t_act], fa_v[:t_act])
                 ao_cols = q_el
                 if attn_out.ndim != 2 or attn_out.shape[1] != ao_cols or not attn_out.is_contiguous():
-                    attn_out = attn_out.reshape(t, ao_cols).contiguous()
+                    attn_out = attn_out.reshape(t_act, ao_cols).contiguous()
 
             # 2. Output Projection W_o + P2P_SP1
             live_o: list[torch.Tensor | None] = [None] * k_pipe
             for c, (s, e, sp_len, rs, re) in enumerate(chunks):
                 clen = e - s
+                e_act = e if (not has_pad or e <= t_act) else t_act
+                act_len = e_act - s if e_act > s else 0
                 ao_i8_c = chunk_i8[: clen * ao_cols].view(clen, ao_cols)
                 ao_sc_c = chunk_sc[:clen]
-                if fa_gate is not None:
-                    if self._use_fused_sigmoid_gate_dynq and (ao_cols & 63) == 0:
-                        self.ext.run_sigmoid_mul_gate_dynquant_m1(
-                            attn_out[s:e], fa_gate[s:e], ao_i8_c, ao_sc_c, 0
-                        )
-                        self.stats["fia_gate_dynquant_m1"] = (
-                            self.stats.get("fia_gate_dynquant_m1", 0) + 1
-                        )
+                if act_len > 0:
+                    if fa_gate is not None:
+                        if self._use_fused_sigmoid_gate_dynq and (ao_cols & 63) == 0:
+                            self.ext.run_sigmoid_mul_gate_dynquant_m1(
+                                attn_out[s:e_act], fa_gate[s:e_act], ao_i8_c[:act_len], ao_sc_c[:act_len], 0
+                            )
+                            self.stats["fia_gate_dynquant_m1"] = (
+                                self.stats.get("fia_gate_dynquant_m1", 0) + 1
+                            )
+                        else:
+                            assert fa_gated is not None
+                            self.ext.run_sigmoid_mul_gate_m1(
+                                attn_out[s:e_act], fa_gate[s:e_act], fa_gated[s:e_act]
+                            )
+                            self.stats["fia_gate_m1"] += 1
+                            self.ext.run_dynquant_m1(
+                                fa_gated[s:e_act], ao_i8_c[:act_len], ao_sc_c[:act_len], 0
+                            )
+                            self.stats["dynquant_m1"] += 1
                     else:
-                        assert fa_gated is not None
-                        self.ext.run_sigmoid_mul_gate_m1(attn_out[s:e], fa_gate[s:e], fa_gated[s:e])
-                        self.stats["fia_gate_m1"] += 1
-                        self.ext.run_dynquant_m1(fa_gated[s:e], ao_i8_c, ao_sc_c, 0)
+                        self.ext.run_dynquant_m1(
+                            attn_out[s:e_act], ao_i8_c[:act_len], ao_sc_c[:act_len], 0
+                        )
                         self.stats["dynquant_m1"] += 1
-                else:
-                    self.ext.run_dynquant_m1(attn_out[s:e], ao_i8_c, ao_sc_c, 0)
-                    self.stats["dynquant_m1"] += 1
+                if act_len < clen:
+                    ao_i8_c[act_len:].zero_()
+                    ao_sc_c[act_len:].fill_(1.0)
                 o_c = self._qmm(lp.out_proj, ao_i8_c, ao_sc_c)
                 if use_2stream:
                     live_o[c] = o_c
@@ -1071,7 +1195,139 @@ class PyPtoPrefillMegaEngine:
             prev_ev_sp2 = ev_sp2 if (use_2stream and not is_last) else None
             live_dn_prev = live_dn_cur
 
-        # Final Layer Norm: reuse attn_slab for {dn_last, res_full} + 1 batched AllGather across 64 layers!
+        # Opt 1B: Sharded Layer 63 Final Norm + Sharded DSpark SP-fc (n_tail == 0)!
+        # Cuts L63 comm (-33% RS+AG vs AR+AG), eliminates 5x80MB aux AllGathers + 400MB cat
+        # + full [T, 25600] fc GEMM, saving 15-32ms and ~600 MiB peak HBM at 8K!
+        if use_sharded_l63:
+            if is_ephemeral:
+                live_dn_prev.clear()
+                x_cur_i8 = x_cur_sc = x_nxt_i8 = x_nxt_sc = None  # type: ignore[assignment]
+                ao_i8_c = ao_sc_c = swi_i8_c = swi_sc_c = None  # type: ignore[assignment]
+                xc_i8 = xc_sc = None  # type: ignore[assignment]
+                x_i8_ring = x_sc_ring = ()  # type: ignore[assignment]
+                x1_i8 = x1_sc = chunk_i8 = chunk_sc = None  # type: ignore[assignment]
+                for k_dead in (
+                    "x_i8_0", "x_sc_0", "x_i8_1", "x_sc_1",
+                    "x1_i8", "x1_sc", "chunk_i8", "chunk_sc",
+                ):
+                    scr.pop(k_dead, None)
+
+            n_th = t_sp * H
+            dn_rs_in = attn_slab[:n_th].view(self.tp_size, t_sp_sh, H)
+            for c, (_s, _e, _sp_len, rs, re) in enumerate(chunks):
+                sh_len = re - rs
+                dn_c_view = dn_last_chunks[c].view(self.tp_size, sh_len, H)
+                for r_idx in range(self.tp_size):
+                    dn_rs_in[r_idx, rs:re].copy_(dn_c_view[r_idx])
+            dn_last_chunks.clear()
+
+            off2 = _align256(n_th)
+            dn_sh = attn_slab[off2 : off2 + t_sp_sh * H].view(t_sp_sh, H)
+            off3 = _align256(off2 + t_sp_sh * H)
+            hidden_sh = attn_slab[off3 : off3 + t_sp_sh * H].view(t_sp_sh, H)
+            dist.reduce_scatter_tensor(dn_sh, dn_rs_in, group=self.tp_group.device_group)
+            self.ext.run_gamma_add_rmsnorm_m1(
+                dn_sh, res_sh, self.final_norm_w, hidden_sh, res_sh, self.final_eps, True
+            )
+            self.stats["local_rmsnorm_m1"] += 1
+            self.stats["prefill_sharded_l63_calls"] = (
+                self.stats.get("prefill_sharded_l63_calls", 0) + 1
+            )
+
+            # Reuse dn_rs_in's slot in attn_slab as single [tp_size, t_sp_sh, H] gather buffer (0 extra HBM!).
+            gathered_one = attn_slab[:n_th].view(self.tp_size, t_sp_sh, H)
+            dist.all_gather_into_tensor(
+                gathered_one, hidden_sh, group=self.tp_group.device_group
+            )
+            hidden_out = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
+            _unpack_sp_gathered(gathered_one, hidden_out)
+
+            if self.num_layers in aux_set:
+                res_last_full = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
+                dist.all_gather_into_tensor(
+                    gathered_one, res_sh, group=self.tp_group.device_group
+                )
+                _unpack_sp_gathered(gathered_one, res_last_full)
+            else:
+                res_last_full = None
+
+            if is_ephemeral:
+                scr.pop("res_sh", None)
+                res_sh = None  # type: ignore[assignment]
+
+            if num_mid_aux > 0:
+                if use_sp_fc:
+                    cat_sh = torch.empty(
+                        (t_sp_sh, num_mid_aux * H), dtype=torch.bfloat16, device=self.device
+                    )
+                    if aux_sh_buf is not None:
+                        for slot_m in range(num_mid_aux):
+                            cat_sh[:, slot_m * H : (slot_m + 1) * H].copy_(aux_sh_buf[slot_m])
+                        aux_sh_buf = None
+                    else:
+                        assert aux_sh_list is not None
+                        for slot_m in range(num_mid_aux):
+                            src_sh = aux_sh_list[slot_m]
+                            assert src_sh is not None
+                            cat_sh[:, slot_m * H : (slot_m + 1) * H].copy_(src_sh)
+                            del src_sh
+                            aux_sh_list[slot_m] = None
+                        aux_sh_list = None
+                    fc_sh = self._sp_fc_module(cat_sh)
+                    if isinstance(fc_sh, tuple):
+                        fc_sh = fc_sh[0]
+                    del cat_sh
+                    dist.all_gather_into_tensor(
+                        gathered_one, fc_sh, group=self.tp_group.device_group
+                    )
+                    del fc_sh
+                    fc_full = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
+                    _unpack_sp_gathered(gathered_one, fc_full)
+                    aux_hidden_states.append(fc_full[:t_act])
+                    self.stats["prefill_sp_fc_calls"] = (
+                        self.stats.get("prefill_sp_fc_calls", 0) + 1
+                    )
+                    if self.tp_rank == 0 and not getattr(self, "_logged_sp_fc_hit", False):
+                        self._logged_sp_fc_hit = True
+                        print(
+                            f"[PyPTO PrefillMega] first SP-fc + ShardedL63 hit active "
+                            f"(t_act={t_act}, t_pad={t}, t_sp_sh={t_sp_sh}, has_pad={has_pad})",
+                            flush=True,
+                        )
+                else:
+                    if aux_sh_buf is not None:
+                        for slot_m in range(num_mid_aux):
+                            dist.all_gather_into_tensor(
+                                gathered_one, aux_sh_buf[slot_m], group=self.tp_group.device_group
+                            )
+                            aux_t = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
+                            _unpack_sp_gathered(gathered_one, aux_t)
+                            aux_hidden_states.append(aux_t[:t_act])
+                        aux_sh_buf = None
+                    elif aux_sh_list is not None:
+                        for slot_m in range(num_mid_aux):
+                            src_sh = aux_sh_list[slot_m]
+                            assert src_sh is not None
+                            dist.all_gather_into_tensor(
+                                gathered_one, src_sh, group=self.tp_group.device_group
+                            )
+                            del src_sh
+                            aux_sh_list[slot_m] = None
+                            aux_t = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
+                            _unpack_sp_gathered(gathered_one, aux_t)
+                            aux_hidden_states.append(aux_t[:t_act])
+                        aux_sh_list = None
+
+            if res_last_full is not None:
+                aux_hidden_states.append(res_last_full[:t_act])
+            if is_ephemeral:
+                scr.clear()
+            hidden_out = hidden_out[:t_act]
+            if aux_hidden_states:
+                return hidden_out, aux_hidden_states
+            return hidden_out
+
+        # Final Layer Norm (legacy path when n_tail > 0 or _PREFILL_SHARDED_L63=0)
         n_th = t * H
         dn_last = attn_slab[:n_th].view(t, H)
         off2 = _align256(n_th)
@@ -1140,7 +1396,7 @@ class PyPtoPrefillMegaEngine:
                             if n_tail > 0:
                                 assert aux_tail_buf is not None
                                 aux_t[t_sp:t].copy_(aux_tail_buf[slot_m])
-                            mid_aux_outs[slot_m] = aux_t
+                            mid_aux_outs[slot_m] = aux_t[:t_act]
                     del gathered_batch
                 aux_tail_buf = None
             elif aux_sh_list is not None:
@@ -1171,7 +1427,7 @@ class PyPtoPrefillMegaEngine:
                     if n_tail > 0:
                         assert aux_tail_buf is not None
                         aux_t[t_sp:t].copy_(aux_tail_buf[slot_m])
-                    mid_aux_outs[slot_m] = aux_t
+                    mid_aux_outs[slot_m] = aux_t[:t_act]
                 del gathered_one
                 aux_sh_list = None
                 aux_tail_buf = None
@@ -1181,7 +1437,7 @@ class PyPtoPrefillMegaEngine:
                 for slot_m in range(num_mid_aux):
                     aux_t = torch.empty((t, H), dtype=torch.bfloat16, device=self.device)
                     aux_t[t_sp:t].copy_(aux_tail_buf[slot_m])
-                    mid_aux_outs[slot_m] = aux_t
+                    mid_aux_outs[slot_m] = aux_t[:t_act]
                 aux_tail_buf = None
 
             for aux_t in mid_aux_outs:
@@ -1202,9 +1458,10 @@ class PyPtoPrefillMegaEngine:
             )
             self.stats["p2p_allreduce_rmsnorm_m1"] += 1
         if self.num_layers in aux_set:
-            aux_hidden_states.append(res_full.clone())
+            aux_hidden_states.append(res_full[:t_act].clone())
         if is_ephemeral:
             scr.clear()
+        hidden_out = hidden_out[:t_act]
         if aux_hidden_states:
             return hidden_out, aux_hidden_states
         return hidden_out
