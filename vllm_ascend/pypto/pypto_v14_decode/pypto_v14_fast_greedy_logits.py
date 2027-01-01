@@ -91,6 +91,7 @@ def try_install_fast_greedy_logits(
     q_len: int,
     tp_dev_grp: Any,
     rank: int,
+    m1_ext: Any = None,
 ) -> dict[str, Any]:
     """Install non-invasive TP-sharded fast greedy LM head + rejection sampler bypass."""
     if not _env_flag("GDN_PYPTO_FAST_GREEDY_LOGITS", "1"):
@@ -157,9 +158,50 @@ def try_install_fast_greedy_logits(
             if rank == 0:
                 print(f"[FAST_GREEDY_LM] NZ cast skipped: {exc}", flush=True)
 
-    def _compute_top_tokens_impl(h: torch.Tensor) -> torch.Tensor:
+    # Resolve m1_ext for single-pass Pure-BF16 M1 GEMM + Direct-IPC P2P Argmax Merge (0 HCCL!)
+    if m1_ext is None:
+        try:
+            import _gdn_pypto_ext as _m1_mod
+
+            if _m1_mod.is_p2p_ready():
+                m1_ext = _m1_mod
+        except Exception:
+            m1_ext = None
+
+    use_p2p_argmax = bool(
+        _env_flag("GDN_PYPTO_FAST_GREEDY_P2P_ARGMAX", "1")
+        and m1_ext is not None
+        and m1_ext.is_p2p_ready()
+        and hasattr(m1_ext, "run_p2p_argmax_merge_m1")
+    )
+    V_loc = int(lm_head.weight.shape[0])
+    use_m1_bf16_lm = bool(
+        _env_flag("GDN_PYPTO_FAST_GREEDY_M1_GEMM", "1")
+        and lm_head_nz
+        and m1_ext is not None
+        and hasattr(m1_ext, "run_bf16_matmul_m1")
+        and hasattr(m1_ext, "can_bf16_matmul_m1")
+        and m1_ext.can_bf16_matmul_m1(48, H, V_loc, True)
+    )
+
+    def _compute_top_tokens_impl(
+        h: torch.Tensor,
+        out_buf: torch.Tensor | None = None,
+        loc_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         T_cur = int(h.shape[0])
-        loc = F.linear(h, lm_head.weight)
+        if (
+            use_m1_bf16_lm
+            and T_cur <= 64
+            and h.is_contiguous()
+            and m1_ext.can_bf16_matmul_m1(T_cur, H, V_loc, True)
+        ):
+            loc = loc_buf if (loc_buf is not None and loc_buf.shape[0] == T_cur) else torch.empty(
+                (T_cur, V_loc), dtype=w_dtype, device=h.device
+            )
+            m1_ext.run_bf16_matmul_m1(h, lm_head.weight, loc, True, 0)
+        else:
+            loc = F.linear(h, lm_head.weight)
         if soft_cap is not None:
             loc = torch.tanh(loc / soft_cap) * soft_cap
         if scale != 1.0:
@@ -168,29 +210,51 @@ def try_install_fast_greedy_logits(
             loc[..., -num_pad:] = -float("inf")
         lval, lidx = loc.max(dim=-1)
         gidx = lidx + vocab_start
+        if use_p2p_argmax and T_cur <= 1024:
+            res_t = out_buf if (out_buf is not None and out_buf.shape[0] == T_cur) else torch.empty(
+                (T_cur,), dtype=torch.int64, device=h.device
+            )
+            m1_ext.run_p2p_argmax_merge_m1(lval.float(), gidx.to(torch.int32), res_t)
+            return res_t
         pair = torch.stack([lval.float(), gidx.float()], dim=-1)
         gath = tensor_model_parallel_all_gather(pair, dim=-1).view(T_cur, tp_size, 2)
         best_r = gath[:, :, 0].argmax(dim=-1, keepdim=True)
-        return gath[:, :, 1].gather(dim=-1, index=best_r).squeeze(-1).to(torch.int64)
+        res_t = gath[:, :, 1].gather(dim=-1, index=best_r).squeeze(-1).to(torch.int64)
+        if out_buf is not None and out_buf.shape[0] == T_cur:
+            out_buf.copy_(res_t)
+            return out_buf
+        return res_t
 
-    # Capture static NPUGraphs for common decode token counts {B*Q} (+ 1, 4, 8 for prefill/non-spec)
+    # Capture static NPUGraphs for decode buckets {B*Q} (shared across ALL 1 <= T <= max_cap via zero-extra-HBM padding!)
     cap_ts = sorted({int(b) * int(q_len) for b in batch_sizes if int(b) > 0 and int(q_len) > 0})
+    max_cap_t = cap_ts[-1] if cap_ts else 0
+    shared_loc_buf = (
+        torch.empty((max_cap_t, V_loc), dtype=w_dtype, device=dev)
+        if (use_m1_bf16_lm and max_cap_t > 0)
+        else None
+    )
     graph_bundles: dict[int, dict[str, Any]] = {}
     with torch.inference_mode():
         for T_cap in cap_ts:
             h_buf = torch.zeros((T_cap, H), dtype=w_dtype, device=dev)
             out_buf = torch.zeros((T_cap,), dtype=torch.int64, device=dev)
+            loc_slice = shared_loc_buf[:T_cap] if shared_loc_buf is not None else None
             # Warmup eager once before capture
-            out_buf.copy_(_compute_top_tokens_impl(h_buf))
+            _compute_top_tokens_impl(h_buf, out_buf=out_buf, loc_buf=loc_slice)
             torch.npu.synchronize()
             dist.barrier(group=tp_dev_grp)
 
             g_lm = torch.npu.NPUGraph()
             with torch.npu.graph(g_lm):
-                out_buf.copy_(_compute_top_tokens_impl(h_buf))
+                _compute_top_tokens_impl(h_buf, out_buf=out_buf, loc_buf=loc_slice)
             torch.npu.synchronize()
             dist.barrier(group=tp_dev_grp)
-            graph_bundles[T_cap] = {"h_buf": h_buf, "out_buf": out_buf, "graph": g_lm}
+            graph_bundles[T_cap] = {
+                "h_buf": h_buf,
+                "out_buf": out_buf,
+                "loc_slice": loc_slice,
+                "graph": g_lm,
+            }
 
     orig_execute_model = mr.execute_model
     orig_compute_logits = target_model.compute_logits
@@ -203,6 +267,8 @@ def try_install_fast_greedy_logits(
     state: dict[str, Any] = {
         "installed": True,
         "lm_head_nz": lm_head_nz,
+        "p2p_argmax": use_p2p_argmax,
+        "m1_bf16_gemm": use_m1_bf16_lm,
         "graph_buckets": tuple(cap_ts),
         "graph_hits": 0,
         "eager_hits": 0,
@@ -277,11 +343,16 @@ def try_install_fast_greedy_logits(
 
         if not reason:
             T_cur = int(hidden_states.shape[0])
-            bun = graph_bundles.get(T_cur)
+            t_cap = None
+            for ct in cap_ts:
+                if ct >= T_cur:
+                    t_cap = ct
+                    break
+            bun = graph_bundles.get(t_cap) if t_cap is not None else None
             if bun is not None:
-                bun["h_buf"].copy_(hidden_states)
+                bun["h_buf"][:T_cur].copy_(hidden_states)
                 bun["graph"].replay()
-                top_tokens = bun["out_buf"].clone()
+                top_tokens = bun["out_buf"][:T_cur].clone()
                 state["graph_hits"] += 1
             else:
                 top_tokens = _compute_top_tokens_impl(hidden_states)
@@ -290,7 +361,8 @@ def try_install_fast_greedy_logits(
             total_hits = state["graph_hits"] + state["eager_hits"]
             if total_hits == 1 and rank == 0:
                 print(
-                    f"[FAST_GREEDY_LM] first hit active (T={T_cur}, graph={bun is not None}, nz={lm_head_nz})",
+                    f"[FAST_GREEDY_LM] first hit active (T={T_cur}, T_cap={t_cap}, "
+                    f"nz={lm_head_nz}, m1_gemm={use_m1_bf16_lm}, p2p_argmax={use_p2p_argmax})",
                     flush=True,
                 )
 
@@ -390,11 +462,14 @@ def try_install_fast_greedy_logits(
 
     worker._pypto_fast_greedy_logits_state = state
     worker._pypto_fast_greedy_logits_bundles = graph_bundles
+    worker._pypto_fast_greedy_logits_loc_buf = shared_loc_buf
 
     elapsed_s = time.perf_counter() - t0
     info = {
         "installed": True,
         "lm_head_nz": lm_head_nz,
+        "m1_bf16_gemm": use_m1_bf16_lm,
+        "p2p_argmax": use_p2p_argmax,
         "graph_buckets": tuple(cap_ts),
         "tp_size": tp_size,
         "elapsed_s": round(elapsed_s, 3),
@@ -402,8 +477,8 @@ def try_install_fast_greedy_logits(
     if rank == 0:
         print(
             f"[FAST_GREEDY_LM] Installed TP-sharded fast greedy LM head "
-            f"(buckets={tuple(cap_ts)}, lm_head_nz={lm_head_nz}, "
-            f"free_hbm={torch.npu.mem_get_info()[0]/1024**3:.2f}GiB, {elapsed_s:.2f}s)",
+            f"(buckets={tuple(cap_ts)}, lm_head_nz={lm_head_nz}, m1_gemm={use_m1_bf16_lm}, "
+            f"p2p_argmax={use_p2p_argmax}, free_hbm={torch.npu.mem_get_info()[0]/1024**3:.2f}GiB, {elapsed_s:.2f}s)",
             flush=True,
         )
     return info

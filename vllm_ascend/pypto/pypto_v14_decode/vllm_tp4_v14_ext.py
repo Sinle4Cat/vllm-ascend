@@ -4225,7 +4225,7 @@ class PyptoTP4V14Extension:
             mr.model = _make_v14_target_router(keep_target_aclgraph_wrapper, self)
             routed_target_aclgraph = True
 
-        # Install non-invasive DSpark 5-layer + Context-KV + W8A8 + Markov UpdatableGraph v2
+        # Install non-invasive Pure-BF16 DSpark 5-layer + Context-KV + Sharded Markov UpdatableGraph v3
         dspark_draft_graph_info = None
         if not (isinstance(dspark_mega_info, dict) and dspark_mega_info.get("installed", False)):
             try:
@@ -4245,7 +4245,7 @@ class PyptoTP4V14Extension:
                     print(f"[DSPARK_GRAPH] install skipped due to error: {ex}", flush=True)
                 dspark_draft_graph_info = {"installed": False, "error": str(ex)}
 
-        # Install non-invasive TP-sharded Fast Greedy LM Head + Rejection Sampler bypass (P0-2)
+        # Install non-invasive TP-sharded Fast Greedy LM Head + Direct-IPC P2P Argmax (P0-2)
         fast_greedy_lm_info = None
         try:
             from .pypto_v14_fast_greedy_logits import try_install_fast_greedy_logits
@@ -4256,6 +4256,7 @@ class PyptoTP4V14Extension:
                 q_len=Q,
                 tp_dev_grp=tp_dev_grp,
                 rank=rank,
+                m1_ext=m1_ext,
             )
         except Exception as ex:
             if rank == 0:
